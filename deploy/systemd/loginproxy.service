@@ -1,0 +1,51 @@
+[Unit]
+Description=LoginProxy authentication proxy
+Documentation=file:///usr/share/doc/loginproxy/BLUEPRINT.md
+After=network.target
+Before=nginx.service
+
+[Service]
+Type=simple
+User=loginproxy
+Group=loginproxy
+ExecStartPre=/usr/local/bin/loginproxy -config /etc/loginproxy/loginproxy.yaml -check
+ExecStart=/usr/local/bin/loginproxy -config /etc/loginproxy/loginproxy.yaml
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=40s
+
+# /run/loginproxy for Unix sockets, /var/lib/loginproxy for databases
+# (Milestone 2 onward). Group access lets NGINX (added to the loginproxy
+# group) reach a Unix socket listener.
+RuntimeDirectory=loginproxy
+RuntimeDirectoryMode=0750
+StateDirectory=loginproxy
+StateDirectoryMode=0700
+UMask=0077
+
+# Hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

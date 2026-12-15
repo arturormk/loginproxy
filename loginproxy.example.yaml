@@ -1,0 +1,46 @@
+# LoginProxy configuration — Milestone 1 schema.
+#
+# Decoding is strict: unknown keys are rejected. Realms, session scopes,
+# authentication policies, endpoints and capabilities (BLUEPRINT §30) are
+# added to the schema as the corresponding milestones are implemented.
+#
+# Validate with:  loginproxyctl config check --config loginproxy.example.yaml
+
+server:
+  # "host:port" for TCP, or "unix:/absolute/path" for a Unix domain socket.
+  listen: "127.0.0.1:9000"
+
+  # Peers allowed to connect over TCP (IP addresses or CIDR prefixes).
+  # Everything else receives 403. Not used with a Unix socket listener,
+  # where socket_mode and directory permissions define who may connect.
+  trusted_ingress:
+    - "127.0.0.1"
+    - "::1"
+
+  # socket_mode: "0660"            # Unix listener only; never world-accessible
+  # route_header: X-Gateway-Route  # header through which NGINX names the route
+  # read_header_timeout: 10s
+  # idle_timeout: 120s
+  # shutdown_timeout: 30s
+  # max_header_bytes: 65536
+
+applications:
+  demo: {}
+  other: {}
+
+routes:
+  # Route identifiers are what NGINX sends in X-Gateway-Route.
+  demo:
+    application: demo
+    upstream: "http://127.0.0.1:8081"
+
+  # Several routes may belong to one application.
+  demo-media:
+    application: demo
+    upstream: "http://127.0.0.1:8081/media"   # optional path prefix
+    # dial_timeout: 10s
+    # response_header_timeout: 60s   # default: none (allows long polling)
+
+  other:
+    application: other
+    upstream: "unix:/run/other/http.sock"

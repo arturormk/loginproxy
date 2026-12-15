@@ -1,0 +1,68 @@
+// Package protocol defines the header names of the trusted HTTP identity
+// protocol between LoginProxy and downstream applications, and the rules for
+// recognising header names that are reserved for it.
+package protocol
+
+import "strings"
+
+// Identity headers inserted by LoginProxy into forwarded requests.
+// The names are provisional (BLUEPRINT §10).
+const (
+	HeaderUserID    = "X-Auth-User-Id"
+	HeaderSessionID = "X-Auth-Session-Id"
+)
+
+// DefaultRouteHeader is the header through which the trusted ingress (NGINX)
+// names the route of a request, unless configured otherwise.
+const DefaultRouteHeader = "X-Gateway-Route"
+
+// reservedPrefixes are the normalised prefixes of every header name reserved
+// for the internal protocol. Any header whose normalised name starts with one
+// of these is removed from client requests and from downstream responses.
+var reservedPrefixes = []string{
+	"X-AUTH-",
+	"X-SESSION-",
+	"X-LOGINPROXY-",
+}
+
+// Normalize maps a header name onto the form used for reserved-name
+// comparisons: upper case, with every character that is not an ASCII letter
+// or digit replaced by '-'.
+//
+// Header names are case-insensitive, and many server environments (CGI, PHP,
+// WSGI, Rack, ...) also fold '-' and '_' together, so that "X-Auth-User-Id"
+// and "X_Auth_User_Id" reach the application under the same variable name.
+// Comparing normalised names stops a client from smuggling a reserved header
+// past the sanitiser under such an alias.
+func Normalize(name string) string {
+	b := make([]byte, len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			b[i] = c - ('a' - 'A')
+		case (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
+			b[i] = c
+		default:
+			b[i] = '-'
+		}
+	}
+	return string(b)
+}
+
+// IsReserved reports whether name, or an alias of it, belongs to the
+// LoginProxy internal protocol namespace.
+func IsReserved(name string) bool {
+	n := Normalize(name)
+	for _, p := range reservedPrefixes {
+		if strings.HasPrefix(n, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// SameName reports whether two header names are equal after normalisation.
+func SameName(a, b string) bool {
+	return Normalize(a) == Normalize(b)
+}
