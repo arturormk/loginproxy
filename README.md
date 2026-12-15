@@ -8,19 +8,25 @@ or session credentials.
 See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture and
 [docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 1 (minimum functional proxy).** Routing, trusted
-> ingress, header sanitisation and streaming proxying work. Authentication
-> does not exist yet. Not for production use.
+> **Status: Milestone 2 (authentication accounts).** Routing, trusted
+> ingress, header sanitisation and streaming proxying work. Realms, accounts,
+> Argon2id password hashing and administration through `loginproxyctl` work.
+> Login and sessions (Milestone 3) do not exist yet. Not for production use.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `cmd/loginproxy` | the server |
-| `cmd/loginproxyctl` | administration CLI (currently `config check`) |
+| `cmd/loginproxyctl` | administration CLI |
+| `internal/admin` | administrative API (Unix socket) and its client |
 | `internal/config` | strict YAML loading and validation |
+| `internal/ids` | UUID generation and validation |
+| `internal/password` | Argon2id hashing, normalisation, password policy |
 | `internal/protocol` | reserved header namespace |
 | `internal/proxy` | ingress checks, route resolution, sanitisation, proxying |
+| `internal/realm` | realm databases, accounts, authentication |
+| `internal/unixsock` | private Unix socket listeners, peer credentials |
 | `examples/refapp` | reference downstream application (development only) |
 | `deploy/nginx` | example NGINX configuration |
 | `deploy/systemd` | hardened systemd unit |
@@ -29,7 +35,7 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture and
 ## Build and test
 
 ```sh
-make check   # gofmt, go vet, go test
+make check   # gofmt, go vet, go test (Go 1.27+)
 make race    # tests with the race detector
 make build   # bin/loginproxy, bin/loginproxyctl, bin/refapp
 ```
@@ -48,3 +54,20 @@ curl -i -H 'X-Gateway-Route: demo' localhost:9000/leak
 
 The forged identity never reaches the application, and the reserved headers
 that `/leak` sets never reach the client.
+
+Accounts are managed through the administrative socket configured in
+`administration.socket`:
+
+```sh
+export LOGINPROXY_ADMIN_SOCKET=/run/loginproxy/admin.sock
+loginproxyctl realm list
+loginproxyctl user create --realm internal arturo        # prompts twice for a password
+loginproxyctl user list --realm internal
+loginproxyctl user passwd --realm internal arturo
+loginproxyctl user disable --realm internal arturo
+loginproxyctl user rename --realm internal arturo arturo.r
+loginproxyctl user delete --realm internal arturo.r
+```
+
+Run `loginproxyctl help` for every command. Passwords can also be piped in
+with `--password-stdin`; they are never accepted as command-line arguments.

@@ -1,6 +1,6 @@
-# LoginProxy configuration — Milestone 1 schema.
+# LoginProxy configuration — Milestone 2 schema.
 #
-# Decoding is strict: unknown keys are rejected. Realms, session scopes,
+# Decoding is strict: unknown keys are rejected. Session scopes,
 # authentication policies, endpoints and capabilities (BLUEPRINT §30) are
 # added to the schema as the corresponding milestones are implemented.
 #
@@ -23,6 +23,37 @@ server:
   # idle_timeout: 120s
   # shutdown_timeout: 30s
   # max_header_bytes: 65536
+
+logging:
+  level: info        # debug, info, warn, error
+  format: text       # text or json
+
+# Administrative API used by loginproxyctl. Only a Unix socket is supported;
+# its permissions decide who may administer LoginProxy. Omit to disable.
+administration:
+  socket: "/run/loginproxy/admin.sock"
+  # socket_mode: "0600"   # default; "0660" grants the service's group access
+
+# Argon2id parameters for new password hashes, shared by all realms. Existing
+# hashes keep working when these change and are upgraded at the next login.
+# password_hashing:
+#   memory: 64MiB         # at least 7MiB, and memory × iterations >= 36MiB
+#   iterations: 3
+#   parallelism: 4
+#   max_concurrent: 0     # simultaneous hash operations; 0 = number of CPUs
+
+# Realms are independent account populations, one SQLite database each.
+# A missing database is created (mode 0600) at start-up. A database records
+# the realm it belongs to and cannot be opened under another realm's name.
+realms:
+  internal:
+    database: "/var/lib/loginproxy/realms/internal.sqlite"
+    # username: {min_length: 3, max_length: 64}     # ASCII letters, digits, . _ - @ +
+    # password: {min_length: 12, max_length: 256}   # characters after NFKC normalisation
+
+  community:
+    database: "/var/lib/loginproxy/realms/community.sqlite"
+    password: {min_length: 15}
 
 applications:
   demo: {}

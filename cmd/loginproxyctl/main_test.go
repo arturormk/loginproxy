@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"loginproxy/internal/admin"
+	"loginproxy/internal/password"
+	"loginproxy/internal/realm"
+	"loginproxy/internal/unixsock"
+)
+
+type harness struct {
+	t      *testing.T
+	socket string
+	realm  *realm.Realm
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	hasher, _ := password.NewHasher(password.Params{Memory: 64, Iterations: 1, Parallelism: 1}, 2)
+	st, _, err := realm.OpenStore(context.Background(), "internal", filepath.Join(dir, "internal.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := realm.New("internal", st, realm.Options{
+		Usernames: realm.DefaultUsernamePolicy,
+		Passwords: password.Policy{MinLength: 8, MaxLength: 64},
+		Hasher:    hasher,
+	})
+	mgr := realm.NewManager(rl)
+	t.Cleanup(func() { mgr.Close() })
+	socket := filepath.Join(dir, "admin.sock")
+	ln, err := unixsock.Listen(socket, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: admin.NewServer(mgr, nil)}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return &harness{t: t, socket: socket, realm: rl}
+}
+
+type result struct {
+	code           int
+	stdout, stderr string
+}
+
+// call runs loginproxyctl with the given arguments. secrets are returned in
+// order by the fake terminal; stdin, if not nil, replaces it.
+func (h *harness) call(stdin string, terminal bool, secrets []string, args ...string) result {
+	var out, errb bytes.Buffer
+	e := &env{
+		stdin:  strings.NewReader(stdin),
+		stdout: &out,
+		stderr: &errb,
+		getenv: func(k string) string {
+			if k == "LOGINPROXY_ADMIN_SOCKET" {
+				return h.socket
+			}
+			return ""
+		},
+		terminal: func() bool { return terminal },
+		readSecret: func(string) (string, error) {
+			if len(secrets) == 0 {
+				h.t.Fatal("unexpected password prompt")
+			}
+			s := secrets[0]
+			secrets = secrets[1:]
+			return s, nil
+		},
+	}
+	code := run(context.Background(), args, e)
+	return result{code, out.String(), errb.String()}
+}
+
+func TestUserCommands(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	r := h.call("", true, []string{"interactive-pw", "interactive-pw"}, "user", "create", "--realm", "internal", "arturo")
+	if r.code != 0 || !strings.Contains(r.stdout, "created user arturo") {
+		t.Fatalf("create: %+v", r)
+	}
+	if _, err := h.realm.Authenticate(ctx, "arturo", "interactive-pw"); err != nil {
+		t.Errorf("interactive password not set: %v", err)
+	}
+
+	// Flags after positional arguments; password from stdin.
+	r = h.call("stdin-password\n", false, nil, "user", "create", "bot", "--realm", "internal", "--password-stdin")
+	if r.code != 0 {
+		t.Fatalf("create from stdin: %+v", r)
+	}
+	if _, err := h.realm.Authenticate(ctx, "bot", "stdin-password"); err != nil {
+		t.Errorf("stdin password not set: %v", err)
+	}
+
+	r = h.call("", false, nil, "user", "create", "--realm", "internal", "--no-password", "svc")
+	if r.code != 0 {
+		t.Fatalf("create without password: %+v", r)
+	}
+
+	r = h.call("", false, nil, "user", "list", "--realm", "internal")
+	if r.code != 0 || !strings.Contains(r.stdout, "3 users in realm internal") || !strings.Contains(r.stdout, "none") {
+		t.Errorf("list: %+v", r)
+	}
+
+	r = h.call("", false, nil, "user", "show", "--realm", "internal", "--json", "ARTURO")
+	var u realm.User
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &u) != nil || u.Username != "arturo" {
+		t.Fatalf("show --json: %+v", r)
+	}
+
+	r = h.call("", false, nil, "user", "rename", "--realm", "internal", "--id", u.ID, "arturo2")
+	if r.code != 0 || !strings.Contains(r.stdout, "renamed arturo to arturo2") {
+		t.Errorf("rename by id: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "disable", "--realm", "internal", "arturo2")
+	if r.code != 0 || !strings.Contains(r.stdout, "is now disabled") {
+		t.Errorf("disable: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "enable", "--realm", "internal", "arturo2")
+	if r.code != 0 || !strings.Contains(r.stdout, "is now active") {
+		t.Errorf("enable: %+v", r)
+	}
+	r = h.call("new-password-1\n", false, nil, "user", "passwd", "--realm", "internal", "arturo2", "--password-stdin")
+	if r.code != 0 {
+		t.Errorf("passwd: %+v", r)
+	}
+	if _, err := h.realm.Authenticate(ctx, "arturo2", "new-password-1"); err != nil {
+		t.Errorf("new password: %v", err)
+	}
+
+	r = h.call("", false, nil, "realm", "list")
+	if r.code != 0 || !strings.Contains(r.stdout, "internal  3      3") {
+		t.Errorf("realm list: %+v", r)
+	}
+	r = h.call("", false, nil, "status", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"internal"`) {
+		t.Errorf("status: %+v", r)
+	}
+
+	// Deletion requires confirmation.
+	r = h.call("", false, nil, "user", "delete", "--realm", "internal", "svc")
+	if r.code != 1 || !strings.Contains(r.stderr, "--yes") {
+		t.Errorf("delete without confirmation: %+v", r)
+	}
+	r = h.call("wrong\n", true, nil, "user", "delete", "--realm", "internal", "svc")
+	if r.code != 1 || !strings.Contains(r.stderr, "not confirmed") {
+		t.Errorf("delete with wrong confirmation: %+v", r)
+	}
+	r = h.call("svc\n", true, nil, "user", "delete", "--realm", "internal", "svc")
+	if r.code != 0 || !strings.Contains(r.stdout, "deleted svc") {
+		t.Errorf("delete confirmed: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "delete", "--realm", "internal", "bot", "--yes")
+	if r.code != 0 {
+		t.Errorf("delete --yes: %+v", r)
+	}
+}
+
+func TestUserCommandErrors(t *testing.T) {
+	h := newHarness(t)
+	cases := []struct {
+		name     string
+		stdin    string
+		terminal bool
+		secrets  []string
+		args     []string
+		code     int
+		stderr   string
+	}{
+		{"no realm", "", false, nil, []string{"user", "list"}, 1, "--realm is required"},
+		{"unknown realm", "", false, nil, []string{"user", "list", "--realm", "x"}, 1, "no such realm"},
+		{"missing user", "", false, nil, []string{"user", "show", "--realm", "internal", "ghost"}, 1, "no such user"},
+		{"no target", "", false, nil, []string{"user", "show", "--realm", "internal"}, 2, "usage"},
+		{"not a terminal", "", false, nil, []string{"user", "create", "--realm", "internal", "abc"}, 1, "--password-stdin"},
+		{"mismatch", "", true, []string{"one-password", "two-password"}, []string{"user", "create", "--realm", "internal", "abc"}, 1, "do not match"},
+		{"weak", "short\n", false, nil, []string{"user", "create", "--realm", "internal", "abc", "--password-stdin"}, 1, "at least 8"},
+		{"two lines", "a-password\nanother\n", false, nil, []string{"user", "create", "--realm", "internal", "abc", "--password-stdin"}, 1, "exactly one"},
+		{"conflicting flags", "", false, nil, []string{"user", "create", "--realm", "internal", "abc", "--no-password", "--password-stdin"}, 2, "usage"},
+		{"password as flag", "", false, nil, []string{"user", "create", "--realm", "internal", "abc", "--password", "x"}, 1, "flag provided but not defined"},
+		{"bad username", "", false, nil, []string{"user", "create", "--realm", "internal", "a b", "--no-password"}, 1, "may contain only"},
+		{"unknown command", "", false, nil, []string{"frobnicate"}, 2, "usage"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := h.call(c.stdin, c.terminal, c.secrets, c.args...)
+			if r.code != c.code || !strings.Contains(r.stderr, c.stderr) {
+				t.Errorf("got %d %q, want %d containing %q", r.code, r.stderr, c.code, c.stderr)
+			}
+		})
+	}
+}
+
+func TestServerUnreachable(t *testing.T) {
+	var out, errb bytes.Buffer
+	e := &env{stdin: strings.NewReader(""), stdout: &out, stderr: &errb,
+		getenv: func(string) string { return "" }, terminal: func() bool { return false }}
+	code := run(context.Background(), []string{"status", "--socket", filepath.Join(t.TempDir(), "none.sock")}, e)
+	if code != 1 || !strings.Contains(errb.String(), "cannot reach") {
+		t.Errorf("%d %q", code, errb.String())
+	}
+}
+
+func TestConfigCheck(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.yaml")
+	os.WriteFile(good, []byte(`
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+administration: {socket: /run/loginproxy/admin.sock}
+realms: {internal: {database: /var/lib/loginproxy/realms/internal.sqlite}}
+applications: {a: {}}
+routes: {a: {application: a, upstream: "http://127.0.0.1:8081"}}
+`), 0o600)
+	bad := filepath.Join(dir, "bad.yaml")
+	os.WriteFile(bad, []byte("server: {listen: \"127.0.0.1:9000\"}\napplications: {a: {}}\nroutes: {}\n"), 0o600)
+
+	var out, errb bytes.Buffer
+	e := &env{stdout: &out, stderr: &errb}
+	if code := run(context.Background(), []string{"config", "check", "--config", good}, e); code != 0 {
+		t.Fatalf("good config: %d %s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "realm internal") {
+		t.Errorf("output %q", out.String())
+	}
+	out.Reset()
+	if code := run(context.Background(), []string{"config", "check", "--json", "--config", bad}, e); code != 1 {
+		t.Errorf("bad config exit %d", code)
+	}
+	var res struct {
+		Valid    bool     `json:"valid"`
+		Problems []string `json:"problems"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Valid || len(res.Problems) != 2 {
+		t.Errorf("json output %q", out.String())
+	}
+}

@@ -14,9 +14,10 @@ Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=40s
 
-# /run/loginproxy for Unix sockets, /var/lib/loginproxy for databases
-# (Milestone 2 onward). Group access lets NGINX (added to the loginproxy
-# group) reach a Unix socket listener.
+# /run/loginproxy holds the sockets: the proxy socket (if used) with group
+# access for NGINX (add nginx to the loginproxy group), and the admin socket
+# (mode 0600: use "sudo loginproxyctl ..." or run it as the loginproxy user).
+# /var/lib/loginproxy holds the realm databases.
 RuntimeDirectory=loginproxy
 RuntimeDirectoryMode=0750
 StateDirectory=loginproxy

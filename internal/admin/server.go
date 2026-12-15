@@ -1,0 +1,360 @@
+// Package admin implements the administrative API (BLUEPRINT §27) and its
+// client. The API is served only on a Unix domain socket; who may connect is
+// decided by the socket's filesystem permissions.
+//
+// Endpoints (JSON):
+//
+//	GET    /v1/status
+//	GET    /v1/realms
+//	GET    /v1/realms/{realm}/users[?username=NAME]
+//	POST   /v1/realms/{realm}/users                {"username", "password"?}
+//	GET    /v1/realms/{realm}/users/{id}
+//	PATCH  /v1/realms/{realm}/users/{id}           {"username"} or {"status"}
+//	PUT    /v1/realms/{realm}/users/{id}/password  {"password"}
+//	DELETE /v1/realms/{realm}/users/{id}
+//
+// Errors are {"error": {"code", "reason"?, "message"}} with a matching HTTP
+// status. Passwords are accepted in request bodies only and are never logged
+// or returned.
+package admin
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+
+	"loginproxy/internal/password"
+	"loginproxy/internal/realm"
+	"loginproxy/internal/unixsock"
+	"loginproxy/internal/version"
+)
+
+// maxBody bounds request bodies; administrative requests are tiny.
+const maxBody = 64 << 10
+
+// Server serves the administrative API.
+type Server struct {
+	realms *realm.Manager
+	log    *slog.Logger
+	mux    *http.ServeMux
+}
+
+// NewServer returns the administrative API handler.
+func NewServer(realms *realm.Manager, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{realms: realms, log: logger.With("component", "admin"), mux: http.NewServeMux()}
+	s.mux.HandleFunc("GET /v1/status", s.status)
+	s.mux.HandleFunc("GET /v1/realms", s.listRealms)
+	s.mux.HandleFunc("GET /v1/realms/{realm}/users", s.withRealm(s.listUsers))
+	s.mux.HandleFunc("POST /v1/realms/{realm}/users", s.withRealm(s.createUser))
+	s.mux.HandleFunc("GET /v1/realms/{realm}/users/{id}", s.withRealm(s.getUser))
+	s.mux.HandleFunc("PATCH /v1/realms/{realm}/users/{id}", s.withRealm(s.patchUser))
+	s.mux.HandleFunc("PUT /v1/realms/{realm}/users/{id}/password", s.withRealm(s.setPassword))
+	s.mux.HandleFunc("DELETE /v1/realms/{realm}/users/{id}", s.withRealm(s.deleteUser))
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	s.mux.ServeHTTP(w, r)
+}
+
+// Wire types shared with the client.
+
+// StatusInfo is returned by GET /v1/status.
+type StatusInfo struct {
+	Version string   `json:"version"`
+	Realms  []string `json:"realms"`
+}
+
+// RealmInfo is one entry of GET /v1/realms.
+type RealmInfo struct {
+	Name        string `json:"name"`
+	Users       int    `json:"users"`
+	ActiveUsers int    `json:"active_users"`
+}
+
+// CreateUserRequest is the body of POST /v1/realms/{realm}/users.
+type CreateUserRequest struct {
+	Username string  `json:"username"`
+	Password *string `json:"password,omitempty"`
+}
+
+// PatchUserRequest is the body of PATCH /v1/realms/{realm}/users/{id}.
+// Exactly one field must be set.
+type PatchUserRequest struct {
+	Username *string `json:"username,omitempty"`
+	Status   *string `json:"status,omitempty"`
+}
+
+// PasswordRequest is the body of PUT .../password.
+type PasswordRequest struct {
+	Password string `json:"password"`
+}
+
+// ErrorBody is the error response envelope.
+type ErrorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Reason  string `json:"reason,omitempty"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type usersResponse struct {
+	Users []realm.User `json:"users"`
+}
+
+type realmsResponse struct {
+	Realms []RealmInfo `json:"realms"`
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, StatusInfo{Version: version.Version, Realms: s.realms.Names()})
+}
+
+func (s *Server) listRealms(w http.ResponseWriter, r *http.Request) {
+	out := realmsResponse{Realms: []RealmInfo{}}
+	for _, name := range s.realms.Names() {
+		rl, _ := s.realms.Get(name)
+		total, active, err := rl.Counts(r.Context())
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out.Realms = append(out.Realms, RealmInfo{Name: name, Users: total, ActiveUsers: active})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type realmHandler func(http.ResponseWriter, *http.Request, *realm.Realm)
+
+func (s *Server) withRealm(h realmHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rl, ok := s.realms.Get(r.PathValue("realm"))
+		if !ok {
+			writeError(w, http.StatusNotFound, "realm_not_found", "", "no such realm")
+			return
+		}
+		h(w, r, rl)
+	}
+}
+
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	if r.URL.Query().Has("username") {
+		u, err := rl.UserByName(r.Context(), r.URL.Query().Get("username"))
+		switch {
+		case errors.Is(err, realm.ErrNotFound):
+			writeJSON(w, http.StatusOK, usersResponse{Users: []realm.User{}})
+		case err != nil:
+			s.fail(w, r, err)
+		default:
+			writeJSON(w, http.StatusOK, usersResponse{Users: []realm.User{u}})
+		}
+		return
+	}
+	users, err := rl.Users(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, usersResponse{Users: users})
+}
+
+func (s *Server) getUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	u, err := rl.User(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	var req CreateUserRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	u, err := rl.CreateUser(r.Context(), req.Username, req.Password)
+	s.audit(r, "user.create", rl, u.ID, err)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	var req PatchUserRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	var (
+		u   realm.User
+		err error
+		op  string
+	)
+	switch {
+	case req.Username != nil && req.Status == nil:
+		op = "user.rename"
+		u, err = rl.Rename(r.Context(), id, *req.Username)
+	case req.Status != nil && req.Username == nil:
+		op = "user.status"
+		var st realm.Status
+		if st, err = realm.ParseStatus(*req.Status); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_status", "", err.Error())
+			return
+		}
+		u, err = rl.SetStatus(r.Context(), id, st)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request", "", "set exactly one of username or status")
+		return
+	}
+	s.audit(r, op, rl, id, err)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) setPassword(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	var req PasswordRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	u, err := rl.SetPassword(r.Context(), id, req.Password)
+	s.audit(r, "user.password", rl, id, err)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
+	id := r.PathValue("id")
+	err := rl.Delete(r.Context(), id)
+	s.audit(r, "user.delete", rl, id, err)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// audit logs an administrative mutation with the identity of the local
+// process that requested it. Usernames and passwords are never logged.
+func (s *Server) audit(r *http.Request, op string, rl *realm.Realm, userID string, err error) {
+	attrs := []any{"op", op, "realm", rl.Name()}
+	if userID != "" {
+		attrs = append(attrs, "user_id", userID)
+	}
+	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
+		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
+	}
+	if err != nil {
+		attrs = append(attrs, "result", "failed", "error_code", errorCode(err))
+		s.log.Warn("admin operation", attrs...)
+		return
+	}
+	attrs = append(attrs, "result", "ok")
+	s.log.Info("admin operation", attrs...)
+}
+
+func errorCode(err error) string {
+	code, _, _, _ := classify(err)
+	return code
+}
+
+// classify maps service errors onto API errors.
+func classify(err error) (code, reason, message string, status int) {
+	var ue *realm.UsernameError
+	var pe *password.PolicyError
+	switch {
+	case errors.Is(err, realm.ErrNotFound):
+		return "user_not_found", "", "no such user", http.StatusNotFound
+	case errors.Is(err, realm.ErrUsernameTaken):
+		return "username_taken", "", "username already in use", http.StatusConflict
+	case errors.As(err, &ue):
+		return "invalid_username", ue.Reason, ue.Message, http.StatusUnprocessableEntity
+	case errors.As(err, &pe):
+		return "password_policy", pe.Reason, pe.Message, http.StatusUnprocessableEntity
+	}
+	return "internal", "", "internal error", http.StatusInternalServerError
+}
+
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	code, reason, message, status := classify(err)
+	if status == http.StatusInternalServerError {
+		s.log.Error("admin request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	}
+	writeError(w, status, code, reason, message)
+}
+
+// decode reads a single JSON object strictly: correct media type, bounded
+// size, no unknown fields, nothing after the object.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "invalid_request", "", "Content-Type must be application/json")
+		return false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request", "", "request body too large")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_request", "", "malformed JSON: "+jsonProblem(err))
+		}
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_request", "", "unexpected data after JSON object")
+		return false
+	}
+	return true
+}
+
+// jsonProblem describes a decoding error without echoing request content,
+// which may contain a password.
+func jsonProblem(err error) string {
+	var se *json.SyntaxError
+	var te *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &se):
+		return fmt.Sprintf("syntax error at offset %d", se.Offset)
+	case errors.As(err, &te):
+		return fmt.Sprintf("field %q has the wrong type", te.Field)
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected end of input"
+	}
+	// DisallowUnknownFields reports `json: unknown field "name"`; the field
+	// name comes from the request but is not a secret value.
+	return err.Error()
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, reason, message string) {
+	var body ErrorBody
+	body.Error.Code, body.Error.Reason, body.Error.Message = code, reason, message
+	writeJSON(w, status, body)
+}

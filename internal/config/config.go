@@ -40,9 +40,13 @@ const (
 
 // Config is the root of the configuration file.
 type Config struct {
-	Server       Server                  `yaml:"server"`
-	Applications map[string]*Application `yaml:"applications"`
-	Routes       map[string]*Route       `yaml:"routes"`
+	Server          Server                  `yaml:"server"`
+	Logging         Logging                 `yaml:"logging"`
+	Administration  Administration          `yaml:"administration"`
+	PasswordHashing PasswordHashing         `yaml:"password_hashing"`
+	Realms          map[string]*Realm       `yaml:"realms"`
+	Applications    map[string]*Application `yaml:"applications"`
+	Routes          map[string]*Route       `yaml:"routes"`
 }
 
 // Server holds the settings of the proxy listener.
@@ -164,6 +168,10 @@ func (p *problems) add(format string, args ...interface{}) {
 func (c *Config) validate() error {
 	var p problems
 	c.Server.validate(&p)
+	c.Logging.validate(&p)
+	c.Administration.validate(&p)
+	c.PasswordHashing.validate(&p)
+	c.validateRealms(&p)
 
 	if len(c.Applications) == 0 {
 		p.add("applications: at least one application is required")

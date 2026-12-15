@@ -60,4 +60,4 @@ Each fix has a regression test, confirmed to fail without the fix.
   `ServeHTTP`. `ReverseProxy` clears the `ResponseWriter` header map after
   each 1xx response. Downstream 1xx responses must also be prevented from
   setting LoginProxy cookies.
-- Logging is structured (log/slog).
+- Logging is structured (slog): text or JSON, selected in the configuration.
