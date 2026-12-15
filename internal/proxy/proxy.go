@@ -6,10 +6,12 @@ package proxy
 import (
 	"context"
 	"errors"
-	"log"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -21,7 +23,7 @@ type Proxy struct {
 	routeHeader string
 	routes      map[string]*route
 	ingress     *ingress
-	log         *log.Logger
+	log         *slog.Logger
 }
 
 type route struct {
@@ -30,10 +32,21 @@ type route struct {
 	rp          *httputil.ReverseProxy
 }
 
+// forwardInfo carries what ServeHTTP learnt from the trusted ingress to the
+// Rewrite hook, which builds the outbound request.
+type forwardInfo struct {
+	client     netip.Addr
+	haveClient bool
+	proto      string
+	host       string
+}
+
+type forwardKey struct{}
+
 // New builds a Proxy from a validated configuration.
-func New(cfg *config.Config, logger *log.Logger) *Proxy {
+func New(cfg *config.Config, logger *slog.Logger) *Proxy {
 	if logger == nil {
-		logger = log.Default()
+		logger = slog.Default()
 	}
 	p := &Proxy{
 		routeHeader: cfg.Server.RouteHeader,
@@ -55,26 +68,34 @@ func New(cfg *config.Config, logger *log.Logger) *Proxy {
 }
 
 func (p *Proxy) newReverseProxy(id string, rc *config.Route) *httputil.ReverseProxy {
-	target := rc.Target
+	target := rc.Target.URL
 	routeHeader := p.routeHeader
 	return &httputil.ReverseProxy{
-		Director: func(out *http.Request) {
-			out.URL.Scheme = target.URL.Scheme
-			out.URL.Host = target.URL.Host
-			if prefix := target.URL.Path; prefix != "" {
-				out.URL.Path = prefix + out.URL.Path
-				if out.URL.RawPath != "" {
-					out.URL.RawPath = prefix + out.URL.RawPath
+		// Rewrite runs after hop-by-hop headers, including any named in
+		// Connection, and X-Forwarded-* have been removed from the outbound
+		// request, so nothing set here can be stripped by the client.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			// Preserve the original Host so downstream applications can
+			// generate correct absolute URLs.
+			pr.Out.Host = pr.In.Host
+
+			fi, _ := pr.In.Context().Value(forwardKey{}).(*forwardInfo)
+			if fi != nil {
+				if fi.haveClient {
+					pr.Out.Header.Set("X-Forwarded-For", fi.client.String())
+				}
+				pr.Out.Header.Set("X-Forwarded-Proto", fi.proto)
+				if fi.host != "" {
+					pr.Out.Header.Set("X-Forwarded-Host", fi.host)
 				}
 			}
-			// The original Host header is preserved so that downstream
-			// applications can generate correct absolute URLs.
-			sanitizeTrailerDeclarations(out.Trailer, routeHeader)
+			sanitizeTrailerDeclarations(pr.Out.Trailer, routeHeader)
 		},
 		Transport:      newTransport(rc),
 		ModifyResponse: modifyResponse,
 		ErrorHandler:   p.errorHandler(id),
-		ErrorLog:       p.log,
+		ErrorLog:       slog.NewLogLogger(p.log.Handler(), slog.LevelError),
 	}
 }
 
@@ -106,8 +127,47 @@ func newTransport(rc *config.Route) *http.Transport {
 
 func modifyResponse(res *http.Response) error {
 	sanitizeResponseHeaders(res.Header)
+	if res.StatusCode != http.StatusSwitchingProtocols && res.Body != nil {
+		// Reserved names must neither be announced as trailers nor sent as
+		// trailers. Trailer values only arrive when the body reaches EOF,
+		// so they are filtered again at that point. (101 responses are
+		// skipped: their body is the raw connection.)
+		sanitizeResponseHeaders(res.Trailer)
+		res.Body = &trailerFilter{ReadCloser: res.Body, res: res}
+	}
 	return nil
 }
+
+// trailerFilter removes reserved trailers once the body, and therefore the
+// trailer section, has been read completely.
+type trailerFilter struct {
+	io.ReadCloser
+	res *http.Response
+}
+
+func (t *trailerFilter) Read(p []byte) (int, error) {
+	n, err := t.ReadCloser.Read(p)
+	if err == io.EOF {
+		sanitizeResponseHeaders(t.res.Trailer)
+	}
+	return n, err
+}
+
+// responseWriter sanitises the headers of informational (1xx) responses,
+// which ReverseProxy forwards directly without calling ModifyResponse.
+type responseWriter struct {
+	http.ResponseWriter
+}
+
+func (w *responseWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		sanitizeResponseHeaders(w.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach Flush and Hijack.
+func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Request, error) {
 	return func(w http.ResponseWriter, r *http.Request, err error) {
@@ -118,22 +178,22 @@ func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Req
 		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			p.log.Printf("route %s: downstream timeout: %v", routeID, err)
+			p.log.Warn("downstream timeout", "route", routeID, "err", err)
 			httpError(w, http.StatusGatewayTimeout)
 			return
 		}
-		p.log.Printf("route %s: downstream error: %v", routeID, err)
+		p.log.Warn("downstream error", "route", routeID, "err", err)
 		httpError(w, http.StatusBadGateway)
 	}
 }
 
 // ServeHTTP implements the ordinary request pipeline of BLUEPRINT §12 as far
-// as Milestone 1 reaches: ingress validation, route resolution, header
-// sanitisation and forwarding.
+// as the current milestone reaches: ingress validation, route resolution,
+// header sanitisation and forwarding.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Only trusted ingress sources may talk to LoginProxy.
 	if !p.ingress.trusted(r) {
-		p.log.Printf("refused request from untrusted peer %s", r.RemoteAddr)
+		p.log.Warn("refused request from untrusted peer", "peer", r.RemoteAddr)
 		w.Header().Set("Connection", "close")
 		httpError(w, http.StatusForbidden)
 		return
@@ -144,7 +204,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// other than exactly one value naming a configured route is rejected.
 	names := headerValues(r.Header, p.routeHeader)
 	if len(names) > 1 {
-		p.log.Printf("rejected request with %d routing header values", len(names))
+		p.log.Warn("rejected request with ambiguous route", "values", len(names))
 		httpError(w, http.StatusBadRequest)
 		return
 	}
@@ -154,9 +214,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt == nil {
 		if len(names) == 0 {
-			p.log.Printf("rejected request without a %s header", p.routeHeader)
+			p.log.Warn("rejected request without route header", "header", p.routeHeader)
 		} else {
-			p.log.Printf("rejected request for unknown route %q", names[0])
+			p.log.Warn("rejected request for unknown route", "route", names[0])
 		}
 		httpError(w, http.StatusNotFound)
 		return
@@ -166,36 +226,46 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest)
 		return
 	}
+	// Dot segments would let a request escape an upstream path prefix
+	// ("/media" + "/../admin"), because neither net/http nor NGINX
+	// (proxy_pass without a URI) normalises the path before it gets here.
+	if hasDotSegment(r.URL.Path) {
+		p.log.Warn("rejected request with dot segments in path", "route", rt.id)
+		httpError(w, http.StatusBadRequest)
+		return
+	}
 
 	// Read forwarding metadata from the trusted ingress before it is
-	// stripped, then regenerate it.
+	// stripped; Rewrite regenerates it.
 	client, haveClient := p.ingress.clientAddr(r)
-	proto := forwardedProto(r)
+	fi := &forwardInfo{client: client, haveClient: haveClient, proto: forwardedProto(r), host: r.Host}
 
 	// 3. Remove reserved and regenerated headers. The request is shallow
 	// copied so the server's view of it is left intact; ReverseProxy makes
 	// its own deep copy before forwarding.
-	out := r.WithContext(r.Context())
+	out := r.WithContext(context.WithValue(r.Context(), forwardKey{}, fi))
 	out.Header = r.Header.Clone()
 	sanitizeRequestHeaders(out.Header, p.routeHeader)
-
-	out.Header.Set("X-Forwarded-Proto", proto)
-	if r.Host != "" {
-		out.Header.Set("X-Forwarded-Host", r.Host)
-	}
-	// ReverseProxy appends the host part of RemoteAddr to X-Forwarded-For.
-	// Pointing it at the client address yields a single-entry header
-	// holding the external client as seen by the trusted ingress.
-	if haveClient {
-		out.RemoteAddr = net.JoinHostPort(client.String(), "0")
-	} else {
-		out.RemoteAddr = ""
-	}
 
 	// 4-10 (authentication) arrive in Milestone 3.
 
 	// 11-13. Forward and stream the response.
-	rt.rp.ServeHTTP(w, out)
+	rt.rp.ServeHTTP(&responseWriter{ResponseWriter: w}, out)
+}
+
+// hasDotSegment reports whether a decoded URL path contains "." or ".."
+// segments. Backslashes count as separators and ";" parameters are ignored,
+// because some servers interpret "\.." and "..;" as parent references.
+func hasDotSegment(path string) bool {
+	for _, seg := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // httpError writes a minimal LoginProxy-generated error response.

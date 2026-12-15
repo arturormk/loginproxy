@@ -1,6 +1,6 @@
 # ADR 0001 — Record architecture decisions; implementation baseline
 
-- Status: accepted
+- Status: accepted; toolchain parts superseded by ADR 0004
 - Date: 2026-12-16
 
 ## Context

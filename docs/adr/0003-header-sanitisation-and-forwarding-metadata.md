@@ -1,6 +1,6 @@
 # ADR 0003 — Header sanitisation and forwarding metadata
 
-- Status: accepted
+- Status: accepted; response-trailer handling superseded by ADR 0004
 - Date: 2026-12-16
 
 ## Context

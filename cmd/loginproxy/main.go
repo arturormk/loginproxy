@@ -6,7 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -29,11 +29,12 @@ func main() {
 		return
 	}
 
-	logger := log.New(os.Stderr, "", log.LstdFlags|log.LUTC)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		logger.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	if *check {
 		fmt.Println("configuration OK")
@@ -41,11 +42,12 @@ func main() {
 	}
 
 	if err := run(cfg, logger); err != nil {
-		logger.Fatal(err)
+		logger.Error("fatal", "err", err)
+		os.Exit(1)
 	}
 }
 
-func run(cfg *config.Config, logger *log.Logger) error {
+func run(cfg *config.Config, logger *slog.Logger) error {
 	ln, err := listen(&cfg.Server)
 	if err != nil {
 		return err
@@ -56,7 +58,7 @@ func run(cfg *config.Config, logger *log.Logger) error {
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.D(),
 		IdleTimeout:       cfg.Server.IdleTimeout.D(),
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
-		ErrorLog:          logger,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		// No ReadTimeout or WriteTimeout: request and response bodies may
 		// legitimately stream for a long time (BLUEPRINT §31).
 	}
@@ -66,21 +68,21 @@ func run(cfg *config.Config, logger *log.Logger) error {
 	done := make(chan error, 1)
 	go func() {
 		sig := <-stop
-		logger.Printf("received %v, shutting down", sig)
+		logger.Info("shutting down", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout.D())
 		defer cancel()
 		done <- srv.Shutdown(ctx)
 	}()
 
-	logger.Printf("loginproxy %s listening on %s:%s with %d routes",
-		version.Version, cfg.Server.ListenNetwork, cfg.Server.ListenAddress, len(cfg.Routes))
+	logger.Info("loginproxy started", "version", version.Version,
+		"listen", cfg.Server.ListenNetwork+":"+cfg.Server.ListenAddress, "routes", len(cfg.Routes))
 	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	if err := <-done; err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	logger.Print("stopped")
+	logger.Info("stopped")
 	return nil
 }
 

@@ -7,12 +7,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"io/ioutil"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -78,7 +76,7 @@ func newEnv(t *testing.T, downstream http.Handler, configure func(upstream strin
 	}
 	buf := &bytes.Buffer{}
 	mu := &sync.Mutex{}
-	logger := log.New(lockedWriter{mu, buf}, "", 0)
+	logger := slog.New(slog.NewTextHandler(lockedWriter{mu, buf}, nil))
 	h := New(cfg, logger)
 	ps := httptest.NewServer(h)
 	t.Cleanup(ps.Close)
@@ -137,7 +135,7 @@ func routeTo(id string) http.Header { return http.Header{"X-Gateway-Route": {id}
 
 func readBody(t *testing.T, res *http.Response) string {
 	t.Helper()
-	b, err := ioutil.ReadAll(res.Body)
+	b, err := io.ReadAll(res.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,12 +468,7 @@ func TestProtocolUpgrade(t *testing.T) {
 }
 
 func TestUnixSocketUpstream(t *testing.T) {
-	dir, err := ioutil.TempDir("", "lp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "ds.sock")
+	sock := filepath.Join(t.TempDir(), "ds.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -559,5 +552,115 @@ func TestRequestTargetForms(t *testing.T) {
 	res = send("CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\nX-Gateway-Route: demo\r\n\r\n")
 	if res.StatusCode != 400 {
 		t.Errorf("CONNECT status %d", res.StatusCode)
+	}
+}
+
+func TestDotSegmentsRejected(t *testing.T) {
+	e := newEnv(t, nil, nil)
+	for _, path := range []string{
+		"/../secret",
+		"/a/../../secret",
+		"/./x",
+		"/%2e%2e/secret",
+		"/%2E%2E%2fsecret",
+		"/..%5csecret",
+		"/..;/secret",
+		"/a/.",
+	} {
+		conn, err := net.Dial("tcp", strings.TrimPrefix(e.proxy.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: x\r\nX-Gateway-Route: prefixed\r\n\r\n", path)
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", path, res.StatusCode)
+		}
+	}
+	if _, hits := e.rec.get(); hits != 0 {
+		t.Errorf("downstream received %d requests", hits)
+	}
+
+	// Dots inside ordinary segment names are fine.
+	got := readBody(t, e.do("GET", "/a/..b/c.d/...", routeTo("prefixed"), nil))
+	if !strings.HasPrefix(got, "path=/base/a/..b/c.d/... ") {
+		t.Errorf("body %q", got)
+	}
+}
+
+func TestInformationalResponsesSanitised(t *testing.T) {
+	e := newEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload; as=style")
+		w.Header().Set("X-Auth-User-Id", "leak")
+		w.Header()["X_Session_Patch"] = []string{"leak"}
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.Header().Del("X-Auth-User-Id")
+		delete(w.Header(), "X_Session_Patch")
+		fmt.Fprint(w, "done")
+	}), nil)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: x\r\nX-Gateway-Route: demo\r\n\r\n")
+	br := bufio.NewReader(conn)
+	hints, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hints.StatusCode != http.StatusEarlyHints || hints.Header.Get("Link") == "" {
+		t.Fatalf("early hints not forwarded: %d %v", hints.StatusCode, hints.Header)
+	}
+	for name := range hints.Header {
+		if protocol.IsReserved(name) {
+			t.Errorf("reserved header %s leaked in 1xx response", name)
+		}
+	}
+	final, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := readBody(t, final); final.StatusCode != 200 || body != "done" {
+		t.Errorf("final response %d %q", final.StatusCode, body)
+	}
+}
+
+func TestResponseTrailersSanitised(t *testing.T) {
+	e := newEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Auth-User-Id, X-Checksum")
+		w.Header().Add("Trailer", "X_Session_Patch")
+		fmt.Fprint(w, "body")
+		w.(http.Flusher).Flush()
+		w.Header().Set("X-Auth-User-Id", "leak")
+		w.Header().Set("X-Checksum", "abc")
+		w.Header()["X_Session_Patch"] = []string{"leak"}
+		// Undeclared trailer, sent with the TrailerPrefix mechanism.
+		w.Header().Set(http.TrailerPrefix+"X-Loginproxy-Late", "leak")
+	}), nil)
+	res := e.do("GET", "/", routeTo("demo"), nil)
+	for _, v := range res.Header.Values("Trailer") {
+		if strings.Contains(strings.ToLower(v), "auth") || strings.Contains(strings.ToLower(v), "session") {
+			t.Errorf("reserved trailer announced: %q", v)
+		}
+	}
+	if body := readBody(t, res); body != "body" {
+		t.Errorf("body %q", body)
+	}
+	if res.Trailer.Get("X-Checksum") != "abc" {
+		t.Errorf("ordinary trailer lost: %v", res.Trailer)
+	}
+	for name := range res.Trailer {
+		if protocol.IsReserved(name) {
+			t.Errorf("reserved trailer %s reached the client", name)
+		}
 	}
 }
