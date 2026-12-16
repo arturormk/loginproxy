@@ -388,3 +388,22 @@ func TestConcurrentCreatesOfSameName(t *testing.T) {
 		t.Errorf("%d concurrent creations succeeded", ok)
 	}
 }
+
+func TestVerifyPassword(t *testing.T) {
+	r := newRealm(t)
+	u, _ := r.CreateUser(ctx, "arturo", ptr("example-password"))
+	got, err := r.VerifyPassword(ctx, u.ID, "example-password")
+	if err != nil || got.ID != u.ID || got.LastLoginAt != nil {
+		t.Errorf("VerifyPassword = %+v, %v", got, err)
+	}
+	if _, err := r.VerifyPassword(ctx, u.ID, "wrong-password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("wrong password: %v", err)
+	}
+	if _, err := r.VerifyPassword(ctx, "not-a-uuid", "example-password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("bad id: %v", err)
+	}
+	r.SetStatus(ctx, u.ID, StatusDisabled)
+	if _, err := r.VerifyPassword(ctx, u.ID, "example-password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Errorf("disabled: %v", err)
+	}
+}

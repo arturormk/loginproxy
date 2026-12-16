@@ -9,17 +9,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"loginproxy/internal/admin"
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
+	"loginproxy/internal/session"
 	"loginproxy/internal/unixsock"
 )
 
 type harness struct {
-	t      *testing.T
-	socket string
-	realm  *realm.Realm
+	t        *testing.T
+	socket   string
+	realm    *realm.Realm
+	sessions *session.Manager
 }
 
 func newHarness(t *testing.T) *harness {
@@ -42,10 +45,17 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: admin.NewServer(mgr, nil)}
+	sm, _, err := session.Open(context.Background(), filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{
+		"web": {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sm.Close() })
+	srv := &http.Server{Handler: admin.NewServer(mgr, sm, nil)}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	return &harness{t: t, socket: socket, realm: rl}
+	return &harness{t: t, socket: socket, realm: rl, sessions: sm}
 }
 
 type result struct {
@@ -241,5 +251,45 @@ routes: {a: {application: a, upstream: "http://127.0.0.1:8081"}}
 	}
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Valid || len(res.Problems) != 2 {
 		t.Errorf("json output %q", out.String())
+	}
+}
+
+func TestSessionCommands(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	pw := "example-password"
+	u, _ := h.realm.CreateUser(ctx, "arturo", &pw)
+	s1, _, _ := h.sessions.Create(ctx, "web", u.ID, false)
+	h.sessions.Create(ctx, "web", u.ID, true)
+
+	r := h.call("", false, nil, "session", "list", "--realm", "internal", "arturo")
+	if r.code != 0 || !strings.Contains(r.stdout, s1.ID) || !strings.Contains(r.stdout, "2 sessions") {
+		t.Fatalf("list: %+v", r)
+	}
+	if r := h.call("", false, nil, "user", "show", "--realm", "internal", "arturo"); !strings.Contains(r.stdout, "2 active") {
+		t.Errorf("user show: %s", r.stdout)
+	}
+	if r := h.call("", false, nil, "session", "list", "arturo"); r.code == 0 {
+		t.Error("account selector without --realm accepted")
+	}
+	if r := h.call("", false, nil, "session", "show", s1.ID); r.code != 0 || !strings.Contains(r.stdout, "active") {
+		t.Errorf("show: %+v", r)
+	}
+	if r := h.call("", false, nil, "session", "revoke", s1.ID); r.code != 0 {
+		t.Errorf("revoke: %+v", r)
+	}
+	if r := h.call("", false, nil, "session", "show", s1.ID); !strings.Contains(r.stdout, "revoked (admin)") {
+		t.Errorf("after revoke: %s", r.stdout)
+	}
+	if r := h.call("", false, nil, "session", "revoke", "00000000-0000-4000-8000-000000000000"); r.code != 1 || !strings.Contains(r.stderr, "no such session") {
+		t.Errorf("unknown: %+v", r)
+	}
+	r = h.call("", false, nil, "session", "revoke-all", "--realm", "internal", "--id", u.ID, "--json")
+	var out struct{ Revoked int }
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &out) != nil || out.Revoked != 1 {
+		t.Errorf("revoke-all: %+v", r)
+	}
+	if r := h.call("", false, nil, "session", "list", "--all", "--json"); !strings.Contains(r.stdout, `"revoke_reason": "admin"`) {
+		t.Errorf("list --all: %s", r.stdout)
 	}
 }

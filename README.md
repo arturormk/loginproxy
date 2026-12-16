@@ -5,13 +5,22 @@ service. Applications run behind LoginProxy and receive a verified user UUID
 and session UUID in trusted HTTP headers. They never see usernames, passwords
 or session credentials.
 
-See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture and
-[docs/adr/](docs/adr/) for the decisions made during implementation.
+See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
+[docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
+do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 2 (authentication accounts).** Routing, trusted
-> ingress, header sanitisation and streaming proxying work. Realms, accounts,
-> Argon2id password hashing and administration through `loginproxyctl` work.
-> Login and sessions (Milestone 3) do not exist yet. Not for production use.
+> **Status: Milestone 3 (browser sessions).** The following work:
+>
+> - routing, trusted ingress, header sanitisation and streaming proxying
+> - realms, accounts and Argon2id password hashing
+> - login, logout, logout everywhere and self-service password change
+> - shared-session single sign-on, and LoginProxy-enforced required
+>   authentication
+> - CSRF protection and rate limiting on authentication endpoints
+> - administration through `loginproxyctl`
+>
+> Bearer tokens (M4) and session variables (M6) do not exist yet. Not for
+> production use.
 
 ## Layout
 
@@ -20,12 +29,16 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture and
 | `cmd/loginproxy` | the server |
 | `cmd/loginproxyctl` | administration CLI |
 | `internal/admin` | administrative API (Unix socket) and its client |
+| `internal/authreq` | strict parsing of login and password-change bodies |
 | `internal/config` | strict YAML loading and validation |
 | `internal/ids` | UUID generation and validation |
 | `internal/password` | Argon2id hashing, normalisation, password policy |
-| `internal/protocol` | reserved header namespace |
-| `internal/proxy` | ingress checks, route resolution, sanitisation, proxying |
+| `internal/protocol` | reserved header namespace and protocol header names |
+| `internal/proxy` | ingress checks, routing, sanitisation, sessions, authentication operations, proxying |
+| `internal/ratelimit` | in-memory failed-attempt limiter |
 | `internal/realm` | realm databases, accounts, authentication |
+| `internal/session` | session database, tokens, expiry, revocation |
+| `internal/sqlitedb` | shared SQLite opening, file safety and migrations |
 | `internal/unixsock` | private Unix socket listeners, peer credentials |
 | `examples/refapp` | reference downstream application (development only) |
 | `deploy/nginx` | example NGINX configuration |
@@ -55,6 +68,20 @@ curl -i -H 'X-Gateway-Route: demo' localhost:9000/leak
 The forged identity never reaches the application, and the reserved headers
 that `/leak` sets never reach the client.
 
+To try logging in over plain HTTP, set `cookie: {secure: false}` on the
+`main` scope. Without it, browsers and curl keep the `__Host-` cookie only
+for HTTPS. Then create an account and log in:
+
+```sh
+loginproxyctl user create --realm internal arturo
+curl -c jar -H 'X-Gateway-Route: demo' \
+     --data 'username=arturo&password=...' localhost:9000/login
+curl -b jar -H 'X-Gateway-Route: demo' localhost:9000/whoami
+```
+
+In a browser, the reference app serves sign-in, account and sign-out pages
+at `/login` and `/account`.
+
 Accounts are managed through the administrative socket configured in
 `administration.socket`:
 
@@ -67,7 +94,14 @@ loginproxyctl user passwd --realm internal arturo
 loginproxyctl user disable --realm internal arturo
 loginproxyctl user rename --realm internal arturo arturo.r
 loginproxyctl user delete --realm internal arturo.r
+
+loginproxyctl session list --realm internal arturo      # active sessions
+loginproxyctl session revoke SESSION-UUID
+loginproxyctl session revoke-all --realm internal arturo
 ```
+
+Disabling or deleting an account, or resetting its password, ends all of its
+sessions immediately.
 
 Run `loginproxyctl help` for every command. Passwords can also be piped in
 with `--password-stdin`; they are never accepted as command-line arguments.

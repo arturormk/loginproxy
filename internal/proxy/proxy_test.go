@@ -77,7 +77,7 @@ func newEnv(t *testing.T, downstream http.Handler, configure func(upstream strin
 	buf := &bytes.Buffer{}
 	mu := &sync.Mutex{}
 	logger := slog.New(slog.NewTextHandler(lockedWriter{mu, buf}, nil))
-	h := New(cfg, logger)
+	h := New(cfg, Deps{Logger: logger})
 	ps := httptest.NewServer(h)
 	t.Cleanup(ps.Close)
 	return &env{t: t, proxy: ps, rec: rec, logBuf: buf, logMu: mu, handler: h}

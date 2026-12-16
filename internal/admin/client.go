@@ -125,7 +125,7 @@ func (c *Client) Realms(ctx context.Context) ([]RealmInfo, error) {
 }
 
 // Users lists the accounts of a realm.
-func (c *Client) Users(ctx context.Context, realmName string) ([]realm.User, error) {
+func (c *Client) Users(ctx context.Context, realmName string) ([]User, error) {
 	var r usersResponse
 	err := c.do(ctx, http.MethodGet, usersPath(realmName), nil, &r)
 	return r.Users, err
@@ -133,50 +133,50 @@ func (c *Client) Users(ctx context.Context, realmName string) ([]realm.User, err
 
 // UserByName finds an account by username. A missing account is reported
 // as an *APIError with code user_not_found.
-func (c *Client) UserByName(ctx context.Context, realmName, username string) (realm.User, error) {
+func (c *Client) UserByName(ctx context.Context, realmName, username string) (User, error) {
 	var r usersResponse
 	if err := c.do(ctx, http.MethodGet, usersPath(realmName)+"?username="+url.QueryEscape(username), nil, &r); err != nil {
-		return realm.User{}, err
+		return User{}, err
 	}
 	if len(r.Users) == 0 {
-		return realm.User{}, &APIError{Status: http.StatusNotFound, Code: "user_not_found", Message: "no such user"}
+		return User{}, &APIError{Status: http.StatusNotFound, Code: "user_not_found", Message: "no such user"}
 	}
 	return r.Users[0], nil
 }
 
 // User returns an account by UUID.
-func (c *Client) User(ctx context.Context, realmName, id string) (realm.User, error) {
-	var u realm.User
+func (c *Client) User(ctx context.Context, realmName, id string) (User, error) {
+	var u User
 	err := c.do(ctx, http.MethodGet, userPath(realmName, id), nil, &u)
 	return u, err
 }
 
 // CreateUser creates an account; a nil password creates one that cannot
 // log in until a password is set.
-func (c *Client) CreateUser(ctx context.Context, realmName, username string, password *string) (realm.User, error) {
-	var u realm.User
+func (c *Client) CreateUser(ctx context.Context, realmName, username string, password *string) (User, error) {
+	var u User
 	err := c.do(ctx, http.MethodPost, usersPath(realmName), CreateUserRequest{Username: username, Password: password}, &u)
 	return u, err
 }
 
 // Rename changes an account's username.
-func (c *Client) Rename(ctx context.Context, realmName, id, username string) (realm.User, error) {
-	var u realm.User
+func (c *Client) Rename(ctx context.Context, realmName, id, username string) (User, error) {
+	var u User
 	err := c.do(ctx, http.MethodPatch, userPath(realmName, id), PatchUserRequest{Username: &username}, &u)
 	return u, err
 }
 
 // SetStatus enables or disables an account.
-func (c *Client) SetStatus(ctx context.Context, realmName, id string, status realm.Status) (realm.User, error) {
+func (c *Client) SetStatus(ctx context.Context, realmName, id string, status realm.Status) (User, error) {
 	s := string(status)
-	var u realm.User
+	var u User
 	err := c.do(ctx, http.MethodPatch, userPath(realmName, id), PatchUserRequest{Status: &s}, &u)
 	return u, err
 }
 
 // SetPassword resets an account's password.
-func (c *Client) SetPassword(ctx context.Context, realmName, id, password string) (realm.User, error) {
-	var u realm.User
+func (c *Client) SetPassword(ctx context.Context, realmName, id, password string) (User, error) {
+	var u User
 	err := c.do(ctx, http.MethodPut, userPath(realmName, id)+"/password", PasswordRequest{Password: password}, &u)
 	return u, err
 }

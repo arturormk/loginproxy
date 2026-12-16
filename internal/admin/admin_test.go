@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
+	"loginproxy/internal/session"
 	"loginproxy/internal/unixsock"
 )
 
@@ -37,9 +39,10 @@ func (s *syncBuffer) String() string {
 }
 
 type fixture struct {
-	client *Client
-	socket string
-	logs   *syncBuffer
+	client   *Client
+	sessions *session.Manager
+	socket   string
+	logs     *syncBuffer
 }
 
 func start(t *testing.T) *fixture {
@@ -72,10 +75,18 @@ func start(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: NewServer(mgr, logger), ConnContext: unixsock.ConnContext}
+	sm, _, err := session.Open(ctx, filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{
+		"web":   {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour},
+		"forum": {Realm: "community", Idle: time.Hour, Absolute: 24 * time.Hour},
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sm.Close() })
+	srv := &http.Server{Handler: NewServer(mgr, sm, logger), ConnContext: unixsock.ConnContext}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	return &fixture{client: NewClient(socket), socket: socket, logs: logs}
+	return &fixture{client: NewClient(socket), sessions: sm, socket: socket, logs: logs}
 }
 
 func apiCode(err error) string {
@@ -248,5 +259,84 @@ func TestConnectError(t *testing.T) {
 	var ce *ConnectError
 	if !errors.As(err, &ce) {
 		t.Errorf("err = %T %v", err, err)
+	}
+}
+
+func TestSessionAdministration(t *testing.T) {
+	f := start(t)
+	c := f.client
+	u, _ := c.CreateUser(ctx, "internal", "arturo", ptr("s3cret-passw0rd"))
+	v, _ := c.CreateUser(ctx, "internal", "other", ptr("s3cret-passw0rd"))
+	s1, _, _ := f.sessions.Create(ctx, "web", u.ID, false)
+	s2, _, _ := f.sessions.Create(ctx, "web", u.ID, false)
+	f.sessions.Create(ctx, "web", v.ID, false)
+
+	got, err := c.User(ctx, "internal", u.ID)
+	if err != nil || got.ActiveSessions != 2 {
+		t.Errorf("User = %+v, %v", got, err)
+	}
+	list, err := c.Sessions(ctx, "internal", u.ID, false)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("Sessions = %d, %v", len(list), err)
+	}
+	if all, _ := c.Sessions(ctx, "", "", false); len(all) != 3 {
+		t.Errorf("all sessions: %d", len(all))
+	}
+	if _, err := c.Sessions(ctx, "nope", "", false); apiCode(err) != "realm_not_found" {
+		t.Errorf("unknown realm: %v", err)
+	}
+
+	if err := c.RevokeSession(ctx, s1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := c.Session(ctx, s1.ID); s.Active || s.RevokeReason != "admin" {
+		t.Errorf("revoked session %+v", s)
+	}
+	if err := c.RevokeSession(ctx, "00000000-0000-4000-8000-000000000000"); apiCode(err) != "session_not_found" {
+		t.Errorf("unknown session: %v", err)
+	}
+	if _, err := c.Session(ctx, "../users"); apiCode(err) != "session_not_found" {
+		t.Errorf("bad id: %v", err)
+	}
+	if n, err := c.RevokeUserSessions(ctx, "internal", u.ID); err != nil || n != 1 {
+		t.Errorf("RevokeUserSessions = %d, %v", n, err)
+	}
+	if s, _ := c.Session(ctx, s2.ID); s.Active {
+		t.Error("session survived revoke-all")
+	}
+	if inactive, _ := c.Sessions(ctx, "internal", u.ID, true); len(inactive) != 2 {
+		t.Errorf("inactive listing: %d", len(inactive))
+	}
+	if !strings.Contains(f.logs.String(), "op=session.revoke") || !strings.Contains(f.logs.String(), "sessions_revoked=1") {
+		t.Errorf("audit log:\n%s", f.logs.String())
+	}
+}
+
+func TestAccountChangesRevokeSessions(t *testing.T) {
+	f := start(t)
+	c := f.client
+	active := func(id string) int {
+		l, _ := f.sessions.List(ctx, session.Filter{Realm: "internal", UserID: id})
+		return len(l)
+	}
+	u, _ := c.CreateUser(ctx, "internal", "arturo", ptr("s3cret-passw0rd"))
+
+	f.sessions.Create(ctx, "web", u.ID, false)
+	if _, err := c.Rename(ctx, "internal", u.ID, "arturo2"); err != nil || active(u.ID) != 1 {
+		t.Errorf("rename revoked sessions: %v", err)
+	}
+	if _, err := c.SetPassword(ctx, "internal", u.ID, "another-passw0rd"); err != nil || active(u.ID) != 0 {
+		t.Errorf("password reset left sessions: %v", err)
+	}
+
+	f.sessions.Create(ctx, "web", u.ID, false)
+	if _, err := c.SetStatus(ctx, "internal", u.ID, realm.StatusDisabled); err != nil || active(u.ID) != 0 {
+		t.Errorf("disable left sessions: %v", err)
+	}
+	c.SetStatus(ctx, "internal", u.ID, realm.StatusActive)
+
+	f.sessions.Create(ctx, "web", u.ID, false)
+	if err := c.DeleteUser(ctx, "internal", u.ID); err != nil || active(u.ID) != 0 {
+		t.Errorf("delete left sessions: %v", err)
 	}
 }

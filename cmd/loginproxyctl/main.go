@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
@@ -45,6 +46,13 @@ commands:
   user enable  --realm R (NAME | --id ID)
   user disable --realm R (NAME | --id ID)
   user delete  --realm R (NAME | --id ID) [--yes]
+  session list [--realm R [NAME | --id ID]] [--all]
+                                           list active sessions (--all: also
+                                           ended ones not yet purged)
+  session show ID                          show one session
+  session revoke ID                        end one session
+  session revoke-all --realm R (NAME | --id ID)
+                                           end every session of an account
   config check [--config PATH]             validate a configuration file
   version                                  print the version
 
@@ -121,6 +129,12 @@ func run(ctx context.Context, args []string, e *env) int {
 			break
 		}
 		err = userCmd(ctx, rest[0], rest[1:], e)
+	case "session":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = sessionCmd(ctx, rest[0], rest[1:], e)
 	default:
 		err = errUsage
 	}
@@ -151,6 +165,7 @@ type opts struct {
 	noPassword    bool
 	passwordStdin bool
 	yes           bool
+	all           bool
 	args          []string
 }
 
@@ -296,7 +311,7 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 
 	// The remaining commands act on one existing user.
 	rest := o.args
-	var u realm.User
+	var u admin.User
 	switch {
 	case o.id != "":
 		u, err = c.User(ctx, o.realm, o.id)
@@ -332,7 +347,7 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 		if err != nil {
 			return err
 		}
-		return report(e, o, u, "password set for %s (%s)\n", u.Username, u.ID)
+		return report(e, o, u, "password set for %s (%s); all of its sessions were ended\n", u.Username, u.ID)
 
 	case "rename":
 		if len(rest) != 1 {
@@ -357,6 +372,9 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 		if err != nil {
 			return err
 		}
+		if st == realm.StatusDisabled {
+			return report(e, o, u, "%s (%s) is now disabled; all of its sessions were ended\n", u.Username, u.ID)
+		}
 		return report(e, o, u, "%s (%s) is now %s\n", u.Username, u.ID, u.Status)
 
 	case "delete":
@@ -380,7 +398,7 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 	return errUsage
 }
 
-func report(e *env, o *opts, u realm.User, format string, args ...any) error {
+func report(e *env, o *opts, u admin.User, format string, args ...any) error {
 	if o.json {
 		return printJSON(e.stdout, u)
 	}
@@ -395,16 +413,16 @@ func fmtTime(t *time.Time) string {
 	return t.Local().Format("2006-01-02 15:04")
 }
 
-func printUsers(w io.Writer, realmName string, users []realm.User) error {
+func printUsers(w io.Writer, realmName string, users []admin.User) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "USERNAME\tID\tSTATUS\tPASSWORD\tCREATED\tLAST LOGIN")
+	fmt.Fprintln(tw, "USERNAME\tID\tSTATUS\tPASSWORD\tSESSIONS\tCREATED\tLAST LOGIN")
 	for _, u := range users {
 		pw := "set"
 		if !u.HasPassword {
 			pw = "none"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			u.Username, u.ID, u.Status, pw, fmtTime(&u.CreatedAt), fmtTime(u.LastLoginAt))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+			u.Username, u.ID, u.Status, pw, u.ActiveSessions, fmtTime(&u.CreatedAt), fmtTime(u.LastLoginAt))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -413,7 +431,7 @@ func printUsers(w io.Writer, realmName string, users []realm.User) error {
 	return err
 }
 
-func printUser(w io.Writer, realmName string, u realm.User) error {
+func printUser(w io.Writer, realmName string, u admin.User) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	pw := "set (changed " + fmtTime(u.PasswordChangedAt) + ")"
 	if !u.HasPassword {
@@ -427,6 +445,7 @@ func printUser(w io.Writer, realmName string, u realm.User) error {
 	fmt.Fprintf(tw, "created:\t%s\n", fmtTime(&u.CreatedAt))
 	fmt.Fprintf(tw, "updated:\t%s\n", fmtTime(&u.UpdatedAt))
 	fmt.Fprintf(tw, "last login:\t%s\n", fmtTime(u.LastLoginAt))
+	fmt.Fprintf(tw, "sessions:\t%d active\n", u.ActiveSessions)
 	return tw.Flush()
 }
 
@@ -474,7 +493,7 @@ func readNewPassword(e *env, fromStdin bool) (string, error) {
 	return first, nil
 }
 
-func confirmDelete(e *env, u realm.User) error {
+func confirmDelete(e *env, u admin.User) error {
 	if !e.terminal() {
 		return errors.New("refusing to delete without confirmation; use --yes")
 	}
@@ -511,6 +530,8 @@ func configCheck(args []string, e *env) int {
 		} else {
 			out["routes"] = routeSummary(cfg)
 			out["realms"] = sortedRealms(cfg)
+			out["session_scopes"] = scopeSummary(cfg)
+			out["applications"] = appSummary(cfg)
 		}
 		_ = printJSON(e.stdout, out)
 		if err != nil {
@@ -529,6 +550,18 @@ func configCheck(args []string, e *env) int {
 	}
 	for _, name := range sortedRealms(cfg) {
 		fmt.Fprintf(e.stdout, "  realm %-20s database %s\n", name, cfg.Realms[name].Database)
+	}
+	for _, sc := range scopeSummary(cfg) {
+		fmt.Fprintf(e.stdout, "  scope %-20s realm %-26s cookie %s\n", sc["scope"], sc["realm"], sc["cookie"])
+	}
+	for _, a := range appSummary(cfg) {
+		if a["authentication"] == config.AuthNone {
+			continue
+		}
+		fmt.Fprintf(e.stdout, "  app   %-20s scope %-26s authentication %s\n", a["application"], a["session_scope"], a["authentication"])
+	}
+	if cfg.Sessions.Database != "" {
+		fmt.Fprintf(e.stdout, "  sessions database %s\n", cfg.Sessions.Database)
 	}
 	if cfg.Administration.Socket != "" {
 		fmt.Fprintf(e.stdout, "  administration socket %s\n", cfg.Administration.Socket)
@@ -559,6 +592,24 @@ func routeSummary(cfg *config.Config) []map[string]string {
 			"application": r.Application,
 			"upstream":    r.Upstream,
 		})
+	}
+	return out
+}
+
+func scopeSummary(cfg *config.Config) []map[string]string {
+	out := []map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(cfg.SessionScopes)) {
+		sc := cfg.SessionScopes[name]
+		out = append(out, map[string]string{"scope": name, "realm": sc.Realm, "cookie": sc.Cookie.Name})
+	}
+	return out
+}
+
+func appSummary(cfg *config.Config) []map[string]string {
+	out := []map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Applications)) {
+		a := cfg.Applications[name]
+		out = append(out, map[string]string{"application": name, "session_scope": a.SessionScope, "authentication": a.Authentication})
 	}
 	return out
 }

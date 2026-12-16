@@ -12,6 +12,27 @@ const (
 	HeaderSessionID = "X-Auth-Session-Id"
 )
 
+// Authentication operation headers, inserted into forwarded requests to
+// configured authentication endpoints (docs/PROTOCOL.md).
+const (
+	// HeaderOperation names the operation: login, logout, logout_all or
+	// password.
+	HeaderOperation = "X-Auth-Operation"
+	// HeaderResult is "success" or "failure".
+	HeaderResult = "X-Auth-Result"
+	// HeaderResultReason explains a failure: invalid_credentials,
+	// unauthenticated or password_policy.
+	HeaderResultReason = "X-Auth-Result-Reason"
+	// HeaderResultDetail refines password_policy failures with the policy
+	// rule that was violated, e.g. too_short.
+	HeaderResultDetail = "X-Auth-Result-Detail"
+	// HeaderEndedSessionID and HeaderEndedUserID identify the session a
+	// logout ended. They are deliberately distinct from the identity
+	// headers: a logged-out identity is never presented as authenticated.
+	HeaderEndedSessionID = "X-Auth-Ended-Session-Id"
+	HeaderEndedUserID    = "X-Auth-Ended-User-Id"
+)
+
 // DefaultRouteHeader is the header through which the trusted ingress (NGINX)
 // names the route of a request, unless configured otherwise.
 const DefaultRouteHeader = "X-Gateway-Route"

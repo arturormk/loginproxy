@@ -1,0 +1,97 @@
+package proxy
+
+import (
+	"net/http"
+	"strings"
+	"time"
+)
+
+// takeCookies removes every LoginProxy session cookie (of any scope) from
+// the request's Cookie headers, so that no application ever receives a
+// session token, and returns the values found under name. Other cookies
+// are forwarded unchanged.
+func takeCookies(h http.Header, ours map[string]bool, name string) []string {
+	lines, ok := h["Cookie"]
+	if !ok {
+		return nil
+	}
+	var values, kept []string
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			k, v, _ := strings.Cut(part, "=")
+			k = strings.TrimSpace(k)
+			if ours[strings.ToLower(k)] {
+				if k == name {
+					values = append(values, strings.TrimSpace(v))
+				}
+				continue
+			}
+			kept = append(kept, part)
+		}
+	}
+	if len(kept) == 0 {
+		delete(h, "Cookie")
+	} else {
+		h["Cookie"] = []string{strings.Join(kept, "; ")}
+	}
+	return values
+}
+
+// dropOurSetCookies removes Set-Cookie headers that would set or clear a
+// LoginProxy session cookie. Applications must never control them.
+func dropOurSetCookies(h http.Header, ours map[string]bool) (dropped int) {
+	lines, ok := h["Set-Cookie"]
+	if !ok {
+		return 0
+	}
+	kept := lines[:0]
+	for _, line := range lines {
+		name, _, _ := strings.Cut(line, "=")
+		if ours[strings.ToLower(strings.TrimSpace(name))] {
+			dropped++
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if len(kept) == 0 {
+		delete(h, "Set-Cookie")
+	} else {
+		h["Set-Cookie"] = kept
+	}
+	return dropped
+}
+
+// sessionCookie builds the cookie that delivers a session token. Remember-me
+// sessions get a persistent cookie lasting until the session's absolute
+// expiry; others get a browser-session cookie.
+func sessionCookie(name, token string, secure bool, persistUntil time.Time, now time.Time) *http.Cookie {
+	c := &http.Cookie{
+		Name:     name,
+		Value:    token,
+		Path:     "/",
+		Secure:   secure,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+	if !persistUntil.IsZero() {
+		c.MaxAge = max(1, int(persistUntil.Sub(now).Seconds()))
+	}
+	return c
+}
+
+// clearingCookie instructs the browser to delete a session cookie.
+func clearingCookie(name string, secure bool) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		Secure:   secure,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	}
+}

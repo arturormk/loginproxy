@@ -210,6 +210,7 @@ func (c *Config) validateRealms(p *problems) {
 		claim(c.Server.ListenAddress, "server.listen")
 	}
 	claim(c.Administration.Socket, "administration.socket")
+	claim(c.Sessions.Database, "sessions.database")
 	for _, name := range sortedKeys(c.Realms) {
 		if r := c.Realms[name]; r != nil {
 			claim(r.Database, "realms."+name+".database")

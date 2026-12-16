@@ -1,8 +1,8 @@
-# LoginProxy configuration — Milestone 2 schema.
+# LoginProxy configuration — Milestone 3 schema.
 #
-# Decoding is strict: unknown keys are rejected. Session scopes,
-# authentication policies, endpoints and capabilities (BLUEPRINT §30) are
-# added to the schema as the corresponding milestones are implemented.
+# Decoding is strict: unknown keys are rejected. Bearer tokens, session
+# variables and capabilities (BLUEPRINT §30) are added to the schema as the
+# corresponding milestones are implemented.
 #
 # Validate with:  loginproxyctl config check --config loginproxy.example.yaml
 
@@ -55,9 +55,68 @@ realms:
     database: "/var/lib/loginproxy/realms/community.sqlite"
     password: {min_length: 15}
 
+# All sessions, of every scope and realm, live in one SQLite database that
+# stores only SHA-256 hashes of session tokens. Required when any session
+# scope is configured.
+sessions:
+  database: "/var/lib/loginproxy/sessions.sqlite"
+
+# A session scope is a single sign-on domain: every application that uses
+# the scope shares its sessions. Each scope has its own cookie, named
+# __Host-lp-<scope> by default, and belongs to exactly one realm.
+session_scopes:
+  main:
+    realm: internal
+    # idle_timeout: 2h          # inactivity before a session ends (minimum 1m)
+    # absolute_timeout: 24h     # maximum lifetime, however active
+    remember_me: 30d            # "remember me" lifetime; omit to disable
+    # remember_me_idle_timeout: 7d
+    # cookie:
+    #   name: "__Host-lp-main"
+    #   secure: true            # false only for plain-HTTP development; the
+    #                           # default name then becomes "lp-main"
+
+  forum:
+    realm: community
+
+# Brute-force protection for login and password changes. LoginProxy answers
+# 429 with Retry-After once a client address or an account has accumulated
+# this many failures within the window; lockouts double up to max_lockout.
+# Kept in memory only: a restart forgets it.
+# login_rate_limit:
+#   per_ip: 20
+#   per_account: 10
+#   lockout: 1m
+#   max_lockout: 15m
+#   window: 15m
+
 applications:
-  demo: {}
-  other: {}
+  demo:
+    session_scope: main
+    # none: no sessions at all; optional (default with a scope): identity is
+    # forwarded when present; required: LoginProxy refuses anonymous requests.
+    authentication: optional
+    # Authentication endpoints. LoginProxy performs the operation, then
+    # forwards the request (credentials removed) with X-Auth-Operation and
+    # X-Auth-Result headers so the application can render the outcome.
+    endpoints:
+      login: "POST /login"
+      logout: "POST /logout"
+      logout_all: "POST /logout-all"
+      password: "POST /password"
+    # Other origins allowed to submit to the endpoints (cross-origin
+    # requests are otherwise refused with 403).
+    # trusted_origins: ["https://www.example.com"]
+
+  # An application sharing the "main" sessions (single sign-on) that is
+  # closed to anonymous users.
+  intranet:
+    session_scope: main
+    authentication: required
+    login_redirect: "/login"              # GET/HEAD go there with ?next=; others get 401
+    public_paths: ["/static/", "/health"] # a trailing slash makes a prefix
+
+  other: {}                                # no authentication
 
 routes:
   # Route identifiers are what NGINX sends in X-Gateway-Route.
@@ -71,6 +130,10 @@ routes:
     upstream: "http://127.0.0.1:8081/media"   # optional path prefix
     # dial_timeout: 10s
     # response_header_timeout: 60s   # default: none (allows long polling)
+
+  intranet:
+    application: intranet
+    upstream: "http://127.0.0.1:8082"
 
   other:
     application: other

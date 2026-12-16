@@ -20,6 +20,7 @@ import (
 	"loginproxy/internal/password"
 	"loginproxy/internal/proxy"
 	"loginproxy/internal/realm"
+	"loginproxy/internal/session"
 	"loginproxy/internal/unixsock"
 	"loginproxy/internal/version"
 )
@@ -52,6 +53,13 @@ func main() {
 	}
 }
 
+// Records of ended sessions are kept this long for auditing (visible with
+// "loginproxyctl session list --all"), then purged.
+const (
+	sessionRetention     = 7 * 24 * time.Hour
+	sessionPurgeInterval = time.Hour
+)
+
 func newLogger(w io.Writer, l config.Logging) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: l.SlogLevel}
 	if l.Format == "json" {
@@ -67,13 +75,35 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	}
 	defer realms.Close()
 
+	var sessions *session.Manager
+	if len(cfg.SessionScopes) > 0 {
+		var created bool
+		sessions, created, err = session.Open(context.Background(), cfg.Sessions.Database,
+			session.PoliciesFromConfig(cfg), logger)
+		if err != nil {
+			return fmt.Errorf("sessions database: %w", err)
+		}
+		defer sessions.Close()
+		if created {
+			logger.Info("created new sessions database", "database", cfg.Sessions.Database)
+		}
+	}
+
+	bg, stopBackground := context.WithCancel(context.Background())
+	defer stopBackground()
+	if sessions != nil {
+		go sessions.RunPurger(bg, sessionPurgeInterval, sessionRetention)
+	}
+	px := proxy.New(cfg, proxy.Deps{Realms: realms, Sessions: sessions, Logger: logger})
+	go px.RunMaintenance(bg)
+
 	ln, err := listen(&cfg.Server)
 	if err != nil {
 		return err
 	}
 	errLog := slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
 	servers := []*http.Server{{
-		Handler:           proxy.New(cfg, logger),
+		Handler:           px,
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.D(),
 		IdleTimeout:       cfg.Server.IdleTimeout.D(),
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
@@ -91,7 +121,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		}
 		listeners = append(listeners, aln)
 		servers = append(servers, &http.Server{
-			Handler:           admin.NewServer(realms, logger),
+			Handler:           admin.NewServer(realms, sessions, logger),
 			ConnContext:       unixsock.ConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
@@ -109,7 +139,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	}
 	logger.Info("loginproxy started", "version", version.Version,
 		"listen", cfg.Server.ListenNetwork+":"+cfg.Server.ListenAddress,
-		"routes", len(cfg.Routes), "realms", len(cfg.Realms))
+		"routes", len(cfg.Routes), "realms", len(cfg.Realms), "session_scopes", len(cfg.SessionScopes))
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

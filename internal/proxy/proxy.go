@@ -1,6 +1,7 @@
 // Package proxy implements LoginProxy's request handling: trusted ingress
-// checks, route resolution, header sanitisation and streaming reverse
-// proxying to explicitly configured downstream servers.
+// checks, route resolution, header sanitisation, session authentication,
+// authentication operations, and streaming reverse proxying to explicitly
+// configured downstream servers.
 package proxy
 
 import (
@@ -16,60 +17,154 @@ import (
 	"time"
 
 	"loginproxy/internal/config"
+	"loginproxy/internal/protocol"
+	"loginproxy/internal/ratelimit"
+	"loginproxy/internal/realm"
+	"loginproxy/internal/session"
 )
+
+// Deps are the services the proxy authenticates against. They may be nil
+// when no application uses authentication.
+type Deps struct {
+	Realms   *realm.Manager
+	Sessions *session.Manager
+	Logger   *slog.Logger
+}
 
 // Proxy is the http.Handler that serves all ingress traffic.
 type Proxy struct {
 	routeHeader string
 	routes      map[string]*route
+	apps        map[string]*app
 	ingress     *ingress
-	log         *slog.Logger
+	sessions    *session.Manager
+	// ourCookies holds the lower-cased names of every scope's session
+	// cookie. They are stripped from all requests and responses.
+	ourCookies map[string]bool
+	ipLimit    *ratelimit.Limiter
+	acctLimit  *ratelimit.Limiter
+	log        *slog.Logger
+	now        func() time.Time
 }
 
 type route struct {
-	id          string
-	application string
-	rp          *httputil.ReverseProxy
+	id  string
+	app *app
+	rp  *httputil.ReverseProxy
 }
 
-// forwardInfo carries what ServeHTTP learnt from the trusted ingress to the
-// Rewrite hook, which builds the outbound request.
+// app is an application's resolved authentication configuration.
+type app struct {
+	name          string
+	mode          string
+	scope         string
+	realm         *realm.Realm
+	cookieName    string
+	cookieSecure  bool
+	publicPaths   []string
+	loginRedirect string
+	endpoints     map[string]string
+	csrf          *http.CrossOriginProtection
+}
+
+// forwardInfo carries what ServeHTTP decided about a request to the Rewrite
+// and ModifyResponse hooks.
 type forwardInfo struct {
 	client     netip.Addr
 	haveClient bool
 	proto      string
 	host       string
+
+	// Identity, inserted as trusted headers.
+	userID, sessionID string
+
+	// Authentication operation metadata.
+	operation, result, reason, detail string
+	endedSessionID, endedUserID       string
+
+	// Response instructions.
+	setCookie   *http.Cookie
+	clearCookie *http.Cookie
+	noStore     bool
 }
 
 type forwardKey struct{}
 
+func infoFrom(ctx context.Context) *forwardInfo {
+	fi, _ := ctx.Value(forwardKey{}).(*forwardInfo)
+	return fi
+}
+
 // New builds a Proxy from a validated configuration.
-func New(cfg *config.Config, logger *slog.Logger) *Proxy {
+func New(cfg *config.Config, deps Deps) *Proxy {
+	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	rl := cfg.LoginRateLimit
 	p := &Proxy{
 		routeHeader: cfg.Server.RouteHeader,
 		routes:      make(map[string]*route, len(cfg.Routes)),
+		apps:        make(map[string]*app, len(cfg.Applications)),
 		ingress: &ingress{
 			unix:     cfg.Server.ListenNetwork == "unix",
 			prefixes: cfg.Server.IngressPrefixes,
 		},
+		sessions:   deps.Sessions,
+		ourCookies: map[string]bool{},
+		ipLimit: ratelimit.New(ratelimit.Config{Threshold: rl.PerIP, Lockout: rl.Lockout.D(),
+			MaxLockout: rl.MaxLockout.D(), Window: rl.Window.D()}),
+		acctLimit: ratelimit.New(ratelimit.Config{Threshold: rl.PerAccount, Lockout: rl.Lockout.D(),
+			MaxLockout: rl.MaxLockout.D(), Window: rl.Window.D()}),
 		log: logger,
+		now: time.Now,
+	}
+	for _, sc := range cfg.SessionScopes {
+		p.ourCookies[strings.ToLower(sc.Cookie.Name)] = true
+	}
+	for name, ac := range cfg.Applications {
+		a := &app{name: name, mode: ac.Authentication}
+		if ac.Authentication != config.AuthNone {
+			sc := cfg.SessionScopes[ac.SessionScope]
+			a.scope = ac.SessionScope
+			a.cookieName = sc.Cookie.Name
+			a.cookieSecure = sc.Cookie.IsSecure()
+			a.publicPaths = ac.PublicPaths
+			a.loginRedirect = ac.LoginRedirect
+			a.endpoints = ac.Endpoint
+			if deps.Realms != nil {
+				a.realm, _ = deps.Realms.Get(sc.Realm)
+			}
+			a.csrf = http.NewCrossOriginProtection()
+			for _, o := range ac.TrustedOrigins {
+				_ = a.csrf.AddTrustedOrigin(o) // validated by config
+			}
+		}
+		p.apps[name] = a
 	}
 	for id, rc := range cfg.Routes {
-		p.routes[id] = &route{
-			id:          id,
-			application: rc.Application,
-			rp:          p.newReverseProxy(id, rc),
-		}
+		p.routes[id] = &route{id: id, app: p.apps[rc.Application], rp: p.newReverseProxy(id, rc)}
 	}
 	return p
 }
 
+// RunMaintenance periodically drops stale rate-limit entries until ctx ends.
+func (p *Proxy) RunMaintenance(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			p.ipLimit.Sweep()
+			p.acctLimit.Sweep()
+		}
+	}
+}
+
 func (p *Proxy) newReverseProxy(id string, rc *config.Route) *httputil.ReverseProxy {
 	target := rc.Target.URL
-	routeHeader := p.routeHeader
 	return &httputil.ReverseProxy{
 		// Rewrite runs after hop-by-hop headers, including any named in
 		// Connection, and X-Forwarded-* have been removed from the outbound
@@ -79,24 +174,41 @@ func (p *Proxy) newReverseProxy(id string, rc *config.Route) *httputil.ReversePr
 			// Preserve the original Host so downstream applications can
 			// generate correct absolute URLs.
 			pr.Out.Host = pr.In.Host
-
-			fi, _ := pr.In.Context().Value(forwardKey{}).(*forwardInfo)
-			if fi != nil {
-				if fi.haveClient {
-					pr.Out.Header.Set("X-Forwarded-For", fi.client.String())
-				}
-				pr.Out.Header.Set("X-Forwarded-Proto", fi.proto)
-				if fi.host != "" {
-					pr.Out.Header.Set("X-Forwarded-Host", fi.host)
-				}
+			if fi := infoFrom(pr.In.Context()); fi != nil {
+				fi.apply(pr.Out.Header)
 			}
-			sanitizeTrailerDeclarations(pr.Out.Trailer, routeHeader)
+			sanitizeTrailerDeclarations(pr.Out.Trailer, p.routeHeader)
 		},
 		Transport:      newTransport(rc),
-		ModifyResponse: modifyResponse,
+		ModifyResponse: p.modifyResponse,
 		ErrorHandler:   p.errorHandler(id),
 		ErrorLog:       slog.NewLogLogger(p.log.Handler(), slog.LevelError),
 	}
+}
+
+// apply writes forwarding metadata and the trusted identity protocol
+// headers onto an outbound request.
+func (fi *forwardInfo) apply(h http.Header) {
+	if fi.haveClient {
+		h.Set("X-Forwarded-For", fi.client.String())
+	}
+	h.Set("X-Forwarded-Proto", fi.proto)
+	if fi.host != "" {
+		h.Set("X-Forwarded-Host", fi.host)
+	}
+	set := func(k, v string) {
+		if v != "" {
+			h.Set(k, v)
+		}
+	}
+	set(protocol.HeaderUserID, fi.userID)
+	set(protocol.HeaderSessionID, fi.sessionID)
+	set(protocol.HeaderOperation, fi.operation)
+	set(protocol.HeaderResult, fi.result)
+	set(protocol.HeaderResultReason, fi.reason)
+	set(protocol.HeaderResultDetail, fi.detail)
+	set(protocol.HeaderEndedSessionID, fi.endedSessionID)
+	set(protocol.HeaderEndedUserID, fi.endedUserID)
 }
 
 func newTransport(rc *config.Route) *http.Transport {
@@ -125,8 +237,31 @@ func newTransport(rc *config.Route) *http.Transport {
 	}
 }
 
-func modifyResponse(res *http.Response) error {
+// modifyResponse processes a downstream response before it is streamed to
+// the client. Headers LoginProxy adds are added here, never earlier:
+// ReverseProxy clears the client header map after forwarding a 1xx.
+func (p *Proxy) modifyResponse(res *http.Response) error {
 	sanitizeResponseHeaders(res.Header)
+	if n := dropOurSetCookies(res.Header, p.ourCookies); n > 0 {
+		p.log.Warn("downstream tried to set a LoginProxy session cookie; removed", "count", n)
+	}
+	if fi := infoFrom(res.Request.Context()); fi != nil {
+		switch {
+		case fi.setCookie != nil:
+			res.Header.Add("Set-Cookie", fi.setCookie.String())
+		case fi.clearCookie != nil:
+			res.Header.Add("Set-Cookie", fi.clearCookie.String())
+		}
+		switch {
+		case fi.noStore || fi.setCookie != nil || fi.clearCookie != nil:
+			// Responses that change session state must never be cached.
+			res.Header.Set("Cache-Control", "no-store")
+		case fi.userID != "" && res.Header.Get("Cache-Control") == "":
+			// Authenticated content must not land in shared caches unless
+			// the application explicitly says it may.
+			res.Header.Set("Cache-Control", "private")
+		}
+	}
 	if res.StatusCode != http.StatusSwitchingProtocols && res.Body != nil {
 		// Reserved names must neither be announced as trailers nor sent as
 		// trailers. Trailer values only arrive when the body reaches EOF,
@@ -145,8 +280,8 @@ type trailerFilter struct {
 	res *http.Response
 }
 
-func (t *trailerFilter) Read(p []byte) (int, error) {
-	n, err := t.ReadCloser.Read(p)
+func (t *trailerFilter) Read(b []byte) (int, error) {
+	n, err := t.ReadCloser.Read(b)
 	if err == io.EOF {
 		sanitizeResponseHeaders(t.res.Trailer)
 	}
@@ -157,11 +292,13 @@ func (t *trailerFilter) Read(p []byte) (int, error) {
 // which ReverseProxy forwards directly without calling ModifyResponse.
 type responseWriter struct {
 	http.ResponseWriter
+	ourCookies map[string]bool
 }
 
 func (w *responseWriter) WriteHeader(code int) {
 	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
 		sanitizeResponseHeaders(w.Header())
+		dropOurSetCookies(w.Header(), w.ourCookies)
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -187,9 +324,7 @@ func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Req
 	}
 }
 
-// ServeHTTP implements the ordinary request pipeline of BLUEPRINT §12 as far
-// as the current milestone reaches: ingress validation, route resolution,
-// header sanitisation and forwarding.
+// ServeHTTP implements the ordinary request pipeline of BLUEPRINT §12.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1. Only trusted ingress sources may talk to LoginProxy.
 	if !p.ingress.trusted(r) {
@@ -247,10 +382,24 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out.Header = r.Header.Clone()
 	sanitizeRequestHeaders(out.Header, p.routeHeader)
 
-	// 4-10 (authentication) arrive in Milestone 3.
+	// 4-10. Authenticate, apply the application's policy, run
+	// authentication operations. Session cookies never reach applications.
+	a := rt.app
+	if len(p.ourCookies) > 0 {
+		name := ""
+		if a.mode != config.AuthNone {
+			name = a.cookieName
+		}
+		tokens := takeCookies(out.Header, p.ourCookies, name)
+		if a.mode != config.AuthNone {
+			if !p.authenticate(w, out, a, fi, tokens) {
+				return
+			}
+		}
+	}
 
 	// 11-13. Forward and stream the response.
-	rt.rp.ServeHTTP(&responseWriter{ResponseWriter: w}, out)
+	rt.rp.ServeHTTP(&responseWriter{ResponseWriter: w, ourCookies: p.ourCookies}, out)
 }
 
 // hasDotSegment reports whether a decoded URL path contains "." or ".."
@@ -270,10 +419,14 @@ func hasDotSegment(path string) bool {
 
 // httpError writes a minimal LoginProxy-generated error response.
 func httpError(w http.ResponseWriter, code int) {
+	httpErrorMsg(w, code, http.StatusText(code))
+}
+
+func httpErrorMsg(w http.ResponseWriter, code int, msg string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(code)
-	_, _ = w.Write([]byte(http.StatusText(code) + "\n"))
+	_, _ = io.WriteString(w, msg+"\n")
 }

@@ -244,20 +244,37 @@ func (r *Realm) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// Authenticate verifies a username and password. Every failure is reported
-// as an *AuthError matching ErrInvalidCredentials, and every path through
-// the function performs one password hash verification, so neither the
-// result nor its timing reveals whether the account exists, is disabled or
-// has a password (BLUEPRINT §32). Infrastructure errors are returned as
-// themselves and must not be treated as a failed login.
+// Authenticate verifies a username and password and records the login.
+// Every failure is reported as an *AuthError matching
+// ErrInvalidCredentials, and every path through the function performs one
+// password hash verification, so neither the result nor its timing reveals
+// whether the account exists, is disabled or has a password (BLUEPRINT
+// §32). Infrastructure errors are returned as themselves and must not be
+// treated as a failed login.
 func (r *Realm) Authenticate(ctx context.Context, username, pw string) (User, error) {
+	return r.verify(ctx, func() (*record, error) { return r.store.byKey(ctx, Key(username)) }, pw, true)
+}
+
+// VerifyPassword checks the current password of the account with the given
+// UUID, with the same guarantees as Authenticate, without recording a login.
+// It is used before self-service password changes.
+func (r *Realm) VerifyPassword(ctx context.Context, id, pw string) (User, error) {
+	return r.verify(ctx, func() (*record, error) {
+		if _, err := ids.ParseUUID(id); err != nil {
+			return nil, ErrNotFound
+		}
+		return r.store.byID(ctx, id)
+	}, pw, false)
+}
+
+func (r *Realm) verify(ctx context.Context, lookup func() (*record, error), pw string, recordLogin bool) (User, error) {
 	n, err := password.Normalize(pw)
 	if err != nil {
 		// Rejected on its own merits, before any lookup.
 		return User{}, &AuthError{Reason: "invalid_password"}
 	}
 
-	rec, err := r.store.byKey(ctx, Key(username))
+	rec, err := lookup()
 	if errors.Is(err, ErrNotFound) {
 		if err := r.hasher.VerifyDummy(ctx, n); err != nil {
 			return User{}, err
@@ -294,11 +311,13 @@ func (r *Realm) Authenticate(ctx context.Context, username, pw string) (User, er
 			}
 		}
 	}
-	now := r.now()
-	if err := r.store.setLastLogin(ctx, rec.ID, now); err != nil {
-		return User{}, err
+	if recordLogin {
+		now := r.now()
+		if err := r.store.setLastLogin(ctx, rec.ID, now); err != nil {
+			return User{}, err
+		}
+		rec.LastLoginAt = &now
 	}
-	rec.LastLoginAt = &now
 	return rec.User, nil
 }
 

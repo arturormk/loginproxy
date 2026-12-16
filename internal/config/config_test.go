@@ -98,7 +98,7 @@ func TestParseRejects(t *testing.T) {
 		name, yaml, want string
 	}{
 		{"empty", "", "empty"},
-		{"unknown top-level key", base("", "") + "session_scopes: {}\n", "field session_scopes not found"},
+		{"unknown top-level key", base("", "") + "invitations: {}\n", "field invitations not found"},
 		{"misspelt server key", base(`{listen: "127.0.0.1:9000", trusted_ingres: ["127.0.0.1"]}`, ""), "trusted_ingres"},
 		{"two documents", base("", "") + "---\nserver: {}\n", "single YAML document"},
 		{"no listen", base(`{trusted_ingress: ["127.0.0.1"]}`, ""), "server.listen: required"},
@@ -252,5 +252,106 @@ func TestParseSize(t *testing.T) {
 		if _, err := ParseSize(in); err == nil {
 			t.Errorf("ParseSize(%q) accepted", in)
 		}
+	}
+}
+
+const sessionsBase = `
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+realms:
+  internal: {database: /var/lib/lp/internal.sqlite}
+  community: {database: /var/lib/lp/community.sqlite}
+sessions: {database: /var/lib/lp/sessions.sqlite}
+`
+
+func TestSessionsConfig(t *testing.T) {
+	cfg, err := Parse([]byte(sessionsBase + `
+session_scopes:
+  internal:
+    realm: internal
+    remember_me: 30d
+  dev:
+    realm: community
+    idle_timeout: 10m
+    absolute_timeout: 1h
+    cookie: {secure: false}
+applications:
+  vaultdb:
+    session_scope: internal
+    endpoints:
+      login: "POST /api/login"
+      logout: "POST /api/logout"
+      logout_all: "POST /api/logout-all"
+      password: "POST /api/password"
+  sideboard:
+    realm: internal
+    session_scope: internal
+    authentication: required
+    public_paths: ["/static/", "/favicon.ico"]
+    login_redirect: "/login?from=lp"
+    trusted_origins: ["https://other.example.org"]
+    endpoints: {login: "POST /login"}
+  plain: {}
+routes:
+  vaultdb: {application: vaultdb, upstream: "http://127.0.0.1:1"}
+  sideboard: {application: sideboard, upstream: "http://127.0.0.1:2"}
+  plain: {application: plain, upstream: "http://127.0.0.1:3"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := cfg.SessionScopes["internal"]
+	if in.IdleTimeout != DefaultSessionIdle || in.AbsoluteTimeout != DefaultAbsoluteTimeout ||
+		in.RememberMeIdleTimeout.D() != 7*24*time.Hour || in.Cookie.Name != "__Host-lp-internal" || !in.Cookie.IsSecure() {
+		t.Errorf("internal scope %+v", in)
+	}
+	if dev := cfg.SessionScopes["dev"]; dev.Cookie.Name != "lp-dev" || dev.Cookie.IsSecure() {
+		t.Errorf("dev cookie %+v", dev.Cookie)
+	}
+	v := cfg.Applications["vaultdb"]
+	if v.Authentication != AuthOptional || len(v.Endpoint) != 4 || v.Endpoint["POST /api/logout-all"] != OpLogoutAll {
+		t.Errorf("vaultdb %+v", v)
+	}
+	if cfg.Applications["plain"].Authentication != AuthNone {
+		t.Error("app without scope should have no authentication")
+	}
+	if l := cfg.LoginRateLimit; l.PerIP != 20 || l.PerAccount != 10 || l.MaxLockout.D() != 15*time.Minute {
+		t.Errorf("rate limit defaults %+v", l)
+	}
+}
+
+func TestSessionsConfigRejects(t *testing.T) {
+	routes := "routes: {a: {application: a, upstream: \"http://127.0.0.1:1\"}}\n"
+	scope := "session_scopes: {s: {realm: internal}}\n"
+	cases := []struct{ name, yaml, want string }{
+		{"no sessions db", strings.Replace(sessionsBase, "sessions: {database: /var/lib/lp/sessions.sqlite}", "", 1) + scope + "applications: {a: {}}\n", "sessions.database: required"},
+		{"sessions db = realm db", strings.Replace(sessionsBase, "lp/sessions.sqlite", "lp/internal.sqlite", 1) + scope + "applications: {a: {}}\n", "same path"},
+		{"unknown realm", sessionsBase + "session_scopes: {s: {realm: nope}}\napplications: {a: {}}\n", "unknown realm"},
+		{"idle > absolute", sessionsBase + "session_scopes: {s: {realm: internal, idle_timeout: 2d}}\napplications: {a: {}}\n", "idle_timeout"},
+		{"too long", sessionsBase + "session_scopes: {s: {realm: internal, absolute_timeout: 500d}}\napplications: {a: {}}\n", "400d"},
+		{"remember idle alone", sessionsBase + "session_scopes: {s: {realm: internal, remember_me_idle_timeout: 1d}}\napplications: {a: {}}\n", "without remember_me"},
+		{"insecure __Host", sessionsBase + "session_scopes: {s: {realm: internal, cookie: {name: __Host-x, secure: false}}}\napplications: {a: {}}\n", "require secure"},
+		{"bad cookie name", sessionsBase + "session_scopes: {s: {realm: internal, cookie: {name: \"a b\"}}}\napplications: {a: {}}\n", "not a valid cookie name"},
+		{"duplicate cookie", sessionsBase + "session_scopes: {s: {realm: internal, cookie: {name: sid}}, t: {realm: internal, cookie: {name: SID}}}\napplications: {a: {}}\n", "also used by"},
+		{"unknown scope", sessionsBase + scope + "applications: {a: {session_scope: nope}}\n", "unknown session scope"},
+		{"realm mismatch", sessionsBase + scope + "applications: {a: {realm: community, session_scope: s}}\n", "differs from the realm"},
+		{"required without scope", sessionsBase + "applications: {a: {authentication: required}}\n", "session_scope: required"},
+		{"endpoints without scope", sessionsBase + "applications: {a: {endpoints: {login: \"POST /login\"}}}\n", "require a session_scope"},
+		{"bad mode", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: maybe}}\n", "none, optional or required"},
+		{"GET endpoint", sessionsBase + scope + "applications: {a: {session_scope: s, endpoints: {login: \"GET /login\"}}}\n", "POST /path"},
+		{"dup endpoint", sessionsBase + scope + "applications: {a: {session_scope: s, endpoints: {login: \"POST /x\", logout: \"POST /x\"}}}\n", "same endpoint"},
+		{"endpoint dotdot", sessionsBase + scope + "applications: {a: {session_scope: s, endpoints: {login: \"POST /a/../x\"}}}\n", "POST /path"},
+		{"public in optional", sessionsBase + scope + "applications: {a: {session_scope: s, public_paths: [/x]}}\n", "only apply to required"},
+		{"absolute redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"https://evil.example/\"}}\n", "same host"},
+		{"protocol-relative redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"//evil.example/\"}}\n", "same host"},
+		{"bad origin", sessionsBase + scope + "applications: {a: {session_scope: s, trusted_origins: [\"https://x.example/path\"]}}\n", "must be an origin"},
+		{"bad rate limit", sessionsBase + "login_rate_limit: {lockout: 1h, max_lockout: 1m}\napplications: {a: {}}\n", "lockout"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Parse([]byte(c.yaml + routes))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
 	}
 }

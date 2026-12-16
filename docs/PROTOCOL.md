@@ -1,0 +1,184 @@
+# LoginProxy application protocol
+
+This is the contract between LoginProxy and the applications behind it. It
+covers what an application receives and what it must do. The reasons
+behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
+[ADR 0009](adr/0009-authentication-operations.md).
+
+Status: Milestone 3. Header names are provisional until version 1.0.
+
+## Trust
+
+- Applications must accept connections **only from LoginProxy**, by
+  listening on localhost or on a Unix socket that only LoginProxy can
+  reach. All of the guarantees below depend on it.
+- Every header whose name starts with `X-Auth-`, `X-Session-` or
+  `X-LoginProxy-` is reserved. Underscores and dots count as dashes, and
+  case is ignored. LoginProxy removes such headers from client requests and
+  sets only the ones described here. It also removes them from application
+  responses, so applications cannot emit them either.
+- Applications never receive LoginProxy's session cookies. Any
+  `Set-Cookie` they send for such a cookie is dropped.
+
+## Headers on every request
+
+| Header | Meaning |
+|---|---|
+| `X-Auth-User-Id` | UUID of the authenticated user; absent for anonymous requests |
+| `X-Auth-Session-Id` | UUID of the session; stable for the session's lifetime, including token rotations |
+| `X-Forwarded-For` | the client address, as one entry |
+| `X-Forwarded-Proto` | `http` or `https`, as seen by the ingress |
+| `X-Forwarded-Host` | the original `Host` (also kept in `Host`) |
+
+The user UUID is stable for the lifetime of the account, including renames.
+It is never reused. Use it as the key for anything the application stores
+per user.
+
+Each session is unique to one realm and one scope. The same browser may
+hold sessions in several scopes. Applications in one scope share sessions,
+which is how single sign-on works.
+
+## Authentication policy
+
+Each application has one policy:
+
+- **`none`**: no identity headers.
+- **`optional`**: identity headers when the browser has a valid session.
+  The application decides what anonymous users may do.
+- **`required`**: anonymous requests never reach the application, except
+  for the configured `public_paths`, the login page (`login_redirect`) and
+  the authentication endpoints.
+  - LoginProxy answers anonymous `GET`/`HEAD` requests with
+    `302 Location: <login_redirect>?next=<URI>` when `login_redirect` is
+    configured.
+  - Everything else gets `401`.
+  - LoginProxy replaces a `next` that starts with `//` with `/`, but an
+    application that redirects to a `next` it received must still accept
+    only plain same-site paths. That means rejecting control characters
+    (browsers delete tabs and newlines, so `/<TAB>/evil` becomes `//evil`)
+    and backslashes. See `localPath` in `examples/refapp/auth.go`.
+
+## Authentication endpoints
+
+An application can offer up to four endpoints, which the operator
+configures as `"POST /path"`. LoginProxy carries out the operation **before**
+forwarding the request. The application only renders the result. By the
+time the application sees the request, the session and the cookie have
+already changed, and an error response from the application does not undo
+that.
+
+The forwarded request carries:
+
+| Header | Values |
+|---|---|
+| `X-Auth-Operation` | `login`, `logout`, `logout_all`, `password` |
+| `X-Auth-Result` | `success` or `failure` |
+| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy` |
+| `X-Auth-Result-Detail` | for `password_policy`: `too_short`, `too_long`, `blank`, `same_as_username`, `invalid_characters`, `invalid_encoding` |
+| `X-Auth-Ended-Session-Id`, `X-Auth-Ended-User-Id` | on logout: the session that ended |
+
+A request to an endpoint that lacks `X-Auth-Operation` did not pass through
+LoginProxy's endpoint handling, which means the deployment is
+misconfigured. Refuse it.
+
+### Request bodies
+
+- Bodies are `application/x-www-form-urlencoded` or a JSON object, up to
+  64 KiB.
+- LoginProxy removes the credential fields and forwards **all other
+  fields unchanged**. A form can therefore carry its own data, such as a
+  `next` URL or a CSRF token of the application's own.
+- Malformed bodies are answered by LoginProxy (400, 413 or 415) and never
+  reach the application. Malformed means:
+  - duplicate fields
+  - credential field names in a different case
+  - wrong types, for example a number where the password should be
+
+| Operation | Credential fields (removed) |
+|---|---|
+| `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`) |
+| `logout`, `logout_all` | none; the body may be empty |
+| `password` | `current_password`, `new_password` (strings) |
+
+### login
+
+- **Success:** headers carry the **new** identity, `X-Auth-User-Id` and
+  `X-Auth-Session-Id`. Any previous session in the scope has ended.
+  Typical response: `303 See Other` to the page the user came from.
+- **Failure:** `invalid_credentials`. There are **no identity headers**,
+  even if the browser still has a valid session from before. That session
+  stays valid. Show a generic "incorrect username or password" message.
+  LoginProxy deliberately does not reveal whether the account exists or is
+  disabled.
+
+### logout
+
+- Always `success`, even without a session.
+- `X-Auth-User-Id` is absent. The ended session, if there was one, is in
+  `X-Auth-Ended-Session-Id` and `X-Auth-Ended-User-Id`, so the application
+  can discard its own per-session data.
+
+### logout_all
+
+Ends every session of the user in the realm, including sessions in other
+scopes.
+
+- **Success:** as for logout.
+- **Failure:** `unauthenticated` if there was no session.
+
+### password
+
+- **Failure:**
+  - `unauthenticated` if there is no session.
+  - `invalid_credentials` if the current password is wrong. Identity
+    headers are present.
+  - `password_policy` with `X-Auth-Result-Detail` if the new password is
+    not acceptable.
+- **Success:** every other session of the user has ended. The current
+  session continues; its token was replaced and the new cookie is in the
+  response.
+
+### Refusals made by LoginProxy
+
+These responses come from LoginProxy itself and never reach the
+application:
+
+| Status | When |
+|---|---|
+| 400 / 413 / 415 | malformed authentication request |
+| 401 / 302 | anonymous request in `required` mode |
+| 403 | cross-origin request to an authentication endpoint (`Sec-Fetch-Site` or `Origin`, unless listed in `trusted_origins`) |
+| 429 + `Retry-After` | too many failed attempts from the client address or for the account |
+| 503 | the session or account store is unavailable; never downgraded to anonymous |
+
+## Caching
+
+- LoginProxy adds `Cache-Control: no-store` to responses from
+  authentication endpoints and to any response that sets or clears a
+  session cookie.
+- Authenticated responses without their own `Cache-Control` get `private`.
+- Applications that want something else must set `Cache-Control` themselves.
+
+## A minimal application
+
+```go
+http.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+    if r.Header.Get("X-Auth-Operation") != "login" {
+        http.Error(w, "misconfigured", 500)
+        return
+    }
+    if r.Header.Get("X-Auth-Result") == "success" {
+        http.Redirect(w, r, "/", http.StatusSeeOther)
+        return
+    }
+    renderLoginForm(w, "Incorrect username or password.")
+})
+
+http.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+    if uid := r.Header.Get("X-Auth-User-Id"); uid != "" {
+        fmt.Fprintf(w, "hello, user %s", uid)
+    }
+})
+```
+
+`examples/refapp` implements every endpoint.

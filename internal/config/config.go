@@ -40,13 +40,16 @@ const (
 
 // Config is the root of the configuration file.
 type Config struct {
-	Server          Server                  `yaml:"server"`
-	Logging         Logging                 `yaml:"logging"`
-	Administration  Administration          `yaml:"administration"`
-	PasswordHashing PasswordHashing         `yaml:"password_hashing"`
-	Realms          map[string]*Realm       `yaml:"realms"`
-	Applications    map[string]*Application `yaml:"applications"`
-	Routes          map[string]*Route       `yaml:"routes"`
+	Server          Server                   `yaml:"server"`
+	Logging         Logging                  `yaml:"logging"`
+	Administration  Administration           `yaml:"administration"`
+	PasswordHashing PasswordHashing          `yaml:"password_hashing"`
+	Realms          map[string]*Realm        `yaml:"realms"`
+	Sessions        Sessions                 `yaml:"sessions"`
+	SessionScopes   map[string]*SessionScope `yaml:"session_scopes"`
+	LoginRateLimit  LoginRateLimit           `yaml:"login_rate_limit"`
+	Applications    map[string]*Application  `yaml:"applications"`
+	Routes          map[string]*Route        `yaml:"routes"`
 }
 
 // Server holds the settings of the proxy listener.
@@ -79,11 +82,6 @@ type Server struct {
 	SocketFileMode  os.FileMode    `yaml:"-"`
 	IngressPrefixes []netip.Prefix `yaml:"-"`
 }
-
-// Application is a logical service using LoginProxy (BLUEPRINT §6.2). Realm,
-// session scope, authentication policy, endpoints and capabilities arrive in
-// later milestones.
-type Application struct{}
 
 // Route identifies one downstream server (BLUEPRINT §6.1).
 type Route struct {
@@ -172,6 +170,8 @@ func (c *Config) validate() error {
 	c.Administration.validate(&p)
 	c.PasswordHashing.validate(&p)
 	c.validateRealms(&p)
+	c.validateSessions(&p)
+	c.LoginRateLimit.validate(&p)
 
 	if len(c.Applications) == 0 {
 		p.add("applications: at least one application is required")
@@ -183,6 +183,7 @@ func (c *Config) validate() error {
 		if c.Applications[name] == nil {
 			c.Applications[name] = &Application{}
 		}
+		c.Applications[name].validate(name, c, &p)
 	}
 
 	if len(c.Routes) == 0 {

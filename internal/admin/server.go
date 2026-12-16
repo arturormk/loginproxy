@@ -12,6 +12,13 @@
 //	PATCH  /v1/realms/{realm}/users/{id}           {"username"} or {"status"}
 //	PUT    /v1/realms/{realm}/users/{id}/password  {"password"}
 //	DELETE /v1/realms/{realm}/users/{id}
+//	DELETE /v1/realms/{realm}/users/{id}/sessions  -> {"revoked"}
+//	GET    /v1/sessions[?realm=R&user_id=ID&inactive=true]
+//	GET    /v1/sessions/{id}
+//	DELETE /v1/sessions/{id}
+//
+// Accounts are reported with their number of active sessions. Disabling or
+// deleting an account, or resetting its password, revokes all its sessions.
 //
 // Errors are {"error": {"code", "reason"?, "message"}} with a matching HTTP
 // status. Passwords are accepted in request bodies only and are never logged
@@ -29,6 +36,7 @@ import (
 
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
+	"loginproxy/internal/session"
 	"loginproxy/internal/unixsock"
 	"loginproxy/internal/version"
 )
@@ -38,17 +46,19 @@ const maxBody = 64 << 10
 
 // Server serves the administrative API.
 type Server struct {
-	realms *realm.Manager
-	log    *slog.Logger
-	mux    *http.ServeMux
+	realms   *realm.Manager
+	sessions *session.Manager
+	log      *slog.Logger
+	mux      *http.ServeMux
 }
 
-// NewServer returns the administrative API handler.
-func NewServer(realms *realm.Manager, logger *slog.Logger) *Server {
+// NewServer returns the administrative API handler. sessions may be nil
+// when no session scopes are configured.
+func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Server{realms: realms, log: logger.With("component", "admin"), mux: http.NewServeMux()}
+	s := &Server{realms: realms, sessions: sessions, log: logger.With("component", "admin"), mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /v1/status", s.status)
 	s.mux.HandleFunc("GET /v1/realms", s.listRealms)
 	s.mux.HandleFunc("GET /v1/realms/{realm}/users", s.withRealm(s.listUsers))
@@ -57,6 +67,10 @@ func NewServer(realms *realm.Manager, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("PATCH /v1/realms/{realm}/users/{id}", s.withRealm(s.patchUser))
 	s.mux.HandleFunc("PUT /v1/realms/{realm}/users/{id}/password", s.withRealm(s.setPassword))
 	s.mux.HandleFunc("DELETE /v1/realms/{realm}/users/{id}", s.withRealm(s.deleteUser))
+	s.mux.HandleFunc("DELETE /v1/realms/{realm}/users/{id}/sessions", s.withSessions(s.withRealm(s.revokeUserSessions)))
+	s.mux.HandleFunc("GET /v1/sessions", s.withSessions(s.listSessions))
+	s.mux.HandleFunc("GET /v1/sessions/{id}", s.withSessions(s.getSession))
+	s.mux.HandleFunc("DELETE /v1/sessions/{id}", s.withSessions(s.revokeSession))
 	return s
 }
 
@@ -109,7 +123,7 @@ type ErrorBody struct {
 }
 
 type usersResponse struct {
-	Users []realm.User `json:"users"`
+	Users []User `json:"users"`
 }
 
 type realmsResponse struct {
@@ -152,11 +166,11 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, rl *realm.Rea
 		u, err := rl.UserByName(r.Context(), r.URL.Query().Get("username"))
 		switch {
 		case errors.Is(err, realm.ErrNotFound):
-			writeJSON(w, http.StatusOK, usersResponse{Users: []realm.User{}})
+			writeJSON(w, http.StatusOK, usersResponse{Users: []User{}})
 		case err != nil:
 			s.fail(w, r, err)
 		default:
-			writeJSON(w, http.StatusOK, usersResponse{Users: []realm.User{u}})
+			s.respondUsers(w, r, rl, u)
 		}
 		return
 	}
@@ -165,7 +179,25 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, rl *realm.Rea
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, usersResponse{Users: users})
+	s.respondUsers(w, r, rl, users...)
+}
+
+func (s *Server) respondUsers(w http.ResponseWriter, r *http.Request, rl *realm.Realm, users ...realm.User) {
+	out, err := s.decorate(r.Context(), rl, users...)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, usersResponse{Users: out})
+}
+
+func (s *Server) respondUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm, status int, u realm.User) {
+	out, err := s.decorate(r.Context(), rl, u)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, status, out[0])
 }
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
@@ -174,7 +206,7 @@ func (s *Server) getUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, u)
+	s.respondUser(w, r, rl, http.StatusOK, u)
 }
 
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
@@ -188,7 +220,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request, rl *realm.Re
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, u)
+	s.respondUser(w, r, rl, http.StatusCreated, u)
 }
 
 func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
@@ -218,12 +250,18 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, rl *realm.Rea
 		writeError(w, http.StatusBadRequest, "invalid_request", "", "set exactly one of username or status")
 		return
 	}
-	s.audit(r, op, rl, id, err)
+	var extra []any
+	if err == nil && u.Status == realm.StatusDisabled {
+		var n int
+		n, err = s.revokeUser(r.Context(), rl, id, session.ReasonUserDisabled)
+		extra = []any{"sessions_revoked", n}
+	}
+	s.audit(r, op, rl, id, err, extra...)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, u)
+	s.respondUser(w, r, rl, http.StatusOK, u)
 }
 
 func (s *Server) setPassword(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
@@ -233,18 +271,26 @@ func (s *Server) setPassword(w http.ResponseWriter, r *http.Request, rl *realm.R
 	}
 	id := r.PathValue("id")
 	u, err := rl.SetPassword(r.Context(), id, req.Password)
-	s.audit(r, "user.password", rl, id, err)
+	n := 0
+	if err == nil {
+		n, err = s.revokeUser(r.Context(), rl, id, session.ReasonPasswordReset)
+	}
+	s.audit(r, "user.password", rl, id, err, "sessions_revoked", n)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, u)
+	s.respondUser(w, r, rl, http.StatusOK, u)
 }
 
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
 	id := r.PathValue("id")
 	err := rl.Delete(r.Context(), id)
-	s.audit(r, "user.delete", rl, id, err)
+	n := 0
+	if err == nil {
+		n, err = s.revokeUser(r.Context(), rl, id, session.ReasonUserDeleted)
+	}
+	s.audit(r, "user.delete", rl, id, err, "sessions_revoked", n)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -254,11 +300,12 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, rl *realm.Re
 
 // audit logs an administrative mutation with the identity of the local
 // process that requested it. Usernames and passwords are never logged.
-func (s *Server) audit(r *http.Request, op string, rl *realm.Realm, userID string, err error) {
+func (s *Server) audit(r *http.Request, op string, rl *realm.Realm, userID string, err error, extra ...any) {
 	attrs := []any{"op", op, "realm", rl.Name()}
 	if userID != "" {
 		attrs = append(attrs, "user_id", userID)
 	}
+	attrs = append(attrs, extra...)
 	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
 		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
 	}
@@ -283,6 +330,8 @@ func classify(err error) (code, reason, message string, status int) {
 	switch {
 	case errors.Is(err, realm.ErrNotFound):
 		return "user_not_found", "", "no such user", http.StatusNotFound
+	case errors.Is(err, session.ErrNoSession):
+		return "session_not_found", "", "no such session", http.StatusNotFound
 	case errors.Is(err, realm.ErrUsernameTaken):
 		return "username_taken", "", "username already in use", http.StatusConflict
 	case errors.As(err, &ue):

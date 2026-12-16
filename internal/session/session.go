@@ -1,0 +1,449 @@
+// Package session manages authenticated sessions (BLUEPRINT §9, §17).
+//
+// A session has a public UUID, which applications see, and a secret token,
+// which only the client holds. The database stores a SHA-256 hash of the
+// token, never the token itself.
+package session
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"loginproxy/internal/config"
+	"loginproxy/internal/ids"
+	"loginproxy/internal/sqlitedb"
+)
+
+var spec = sqlitedb.Spec{
+	ApplicationID: 0x4C505353, // "LPSS"
+	Kind:          "sessions",
+	Migrations: []string{
+		// 1: sessions.
+		`
+		CREATE TABLE sessions (
+			id            TEXT PRIMARY KEY,
+			token_hash    BLOB NOT NULL UNIQUE,
+			scope         TEXT NOT NULL,
+			realm         TEXT NOT NULL,
+			user_id       TEXT NOT NULL,
+			remember      INTEGER NOT NULL CHECK (remember IN (0, 1)),
+			created_at    INTEGER NOT NULL,
+			last_seen_at  INTEGER NOT NULL,
+			idle_timeout  INTEGER NOT NULL,  -- milliseconds, fixed at creation
+			expires_at    INTEGER NOT NULL,  -- absolute expiry, fixed at creation
+			rotated_at    INTEGER,
+			revoked_at    INTEGER,
+			revoke_reason TEXT
+		) STRICT;
+		CREATE INDEX sessions_user ON sessions (realm, user_id);
+		CREATE INDEX sessions_expiry ON sessions (expires_at);
+		`,
+	},
+}
+
+// Policy holds the lifetime rules of a session scope.
+type Policy struct {
+	Realm            string
+	Idle             time.Duration
+	Absolute         time.Duration
+	RememberIdle     time.Duration // zero: remember me disabled
+	RememberAbsolute time.Duration
+}
+
+func (p Policy) limits(remember bool) (idle, absolute time.Duration) {
+	if remember && p.RememberAbsolute > 0 {
+		return p.RememberIdle, p.RememberAbsolute
+	}
+	return p.Idle, p.Absolute
+}
+
+// Session is a session record. It never contains the token.
+type Session struct {
+	ID         string    `json:"id"`
+	Scope      string    `json:"scope"`
+	Realm      string    `json:"realm"`
+	UserID     string    `json:"user_id"`
+	Remember   bool      `json:"remember"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastSeenAt time.Time `json:"last_seen_at"`
+	ExpiresAt  time.Time `json:"expires_at"` // effective expiry, idle or absolute
+	// AbsoluteExpiresAt is the latest the session can last with activity.
+	AbsoluteExpiresAt time.Time  `json:"absolute_expires_at"`
+	RotatedAt         *time.Time `json:"rotated_at,omitempty"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	RevokeReason      string     `json:"revoke_reason,omitempty"`
+	Active            bool       `json:"active"`
+
+	idle     time.Duration
+	absolute time.Time
+}
+
+// Revocation reasons.
+const (
+	ReasonLogout         = "logout"
+	ReasonLogoutAll      = "logout_all"
+	ReasonRelogin        = "relogin"
+	ReasonPasswordChange = "password_change"
+	ReasonPasswordReset  = "password_reset"
+	ReasonUserDisabled   = "user_disabled"
+	ReasonUserDeleted    = "user_deleted"
+	ReasonAdmin          = "admin"
+)
+
+// ErrNoSession means the token or ID does not designate a live session:
+// it is unknown, malformed, expired, revoked, or belongs to another scope.
+// It is the only outcome that may be treated as "not authenticated";
+// every other error is an infrastructure failure.
+var ErrNoSession = errors.New("no such session")
+
+// Manager creates, validates and revokes sessions.
+type Manager struct {
+	db       *sql.DB
+	policies map[string]Policy
+	log      *slog.Logger
+
+	// touchEvery limits last-seen writes to one per session per interval.
+	touchEvery time.Duration
+	now        func() time.Time
+}
+
+// Open opens or creates the sessions database.
+func Open(ctx context.Context, path string, policies map[string]Policy, logger *slog.Logger) (*Manager, bool, error) {
+	db, created, err := sqlitedb.Open(ctx, path, spec)
+	if err != nil {
+		return nil, false, err
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Manager{
+		db:         db,
+		policies:   policies,
+		log:        logger.With("component", "sessions"),
+		touchEvery: time.Minute,
+		now:        func() time.Time { return time.Now().UTC() },
+	}, created, nil
+}
+
+// Close closes the database.
+func (m *Manager) Close() error { return m.db.Close() }
+
+// Policy returns the policy of a scope.
+func (m *Manager) Policy(scope string) (Policy, bool) {
+	p, ok := m.policies[scope]
+	return p, ok
+}
+
+// Tokens are "lps1_" followed by 32 random bytes in unpadded base64url.
+const (
+	tokenPrefix = "lps1_"
+	tokenLen    = len(tokenPrefix) + 43
+)
+
+func newToken() (string, []byte) {
+	var b [32]byte
+	_, _ = rand.Read(b[:])
+	t := tokenPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+	h := sha256.Sum256([]byte(t))
+	return t, h[:]
+}
+
+// hashToken validates a token's shape and returns its hash. A plain SHA-256
+// suffices: tokens carry 256 random bits, so there is nothing to brute-force.
+func hashToken(t string) ([]byte, bool) {
+	if len(t) != tokenLen || !strings.HasPrefix(t, tokenPrefix) {
+		return nil, false
+	}
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(t[len(tokenPrefix):]); err != nil {
+		return nil, false
+	}
+	h := sha256.Sum256([]byte(t))
+	return h[:], true
+}
+
+// Create starts a new session for a user and returns it with its token.
+// remember is honoured only if the scope permits it.
+func (m *Manager) Create(ctx context.Context, scope, userID string, remember bool) (Session, string, error) {
+	pol, ok := m.policies[scope]
+	if !ok {
+		return Session{}, "", fmt.Errorf("unknown session scope %q", scope)
+	}
+	remember = remember && pol.RememberAbsolute > 0
+	idle, absolute := pol.limits(remember)
+	now := m.now()
+	token, hash := newToken()
+	id := ids.NewUUID()
+	_, err := m.db.ExecContext(ctx, `
+		INSERT INTO sessions (id, token_hash, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, hash, scope, pol.Realm, userID, remember, ms(now), ms(now), idle.Milliseconds(), ms(now.Add(absolute)))
+	if err != nil {
+		return Session{}, "", err
+	}
+	s, err := m.get(ctx, "id = ?", id)
+	return s, token, err
+}
+
+const columns = `id, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at, rotated_at, revoked_at, revoke_reason`
+
+func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
+	var (
+		s                        Session
+		created, seen, idle, exp int64
+		rotated, revoked         sql.NullInt64
+		reason                   sql.NullString
+	)
+	err := row.Scan(&s.ID, &s.Scope, &s.Realm, &s.UserID, &s.Remember, &created, &seen, &idle, &exp, &rotated, &revoked, &reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNoSession
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	s.CreatedAt, s.LastSeenAt = fromMS(created), fromMS(seen)
+	s.idle, s.absolute = time.Duration(idle)*time.Millisecond, fromMS(exp)
+	if rotated.Valid {
+		t := fromMS(rotated.Int64)
+		s.RotatedAt = &t
+	}
+	if revoked.Valid {
+		t := fromMS(revoked.Int64)
+		s.RevokedAt = &t
+	}
+	s.RevokeReason = reason.String
+	m.evaluate(&s)
+	return s, nil
+}
+
+// evaluate computes the effective expiry and activity of a session. The
+// limits fixed at creation and the scope's current limits both apply; the
+// stricter wins (BLUEPRINT §17), so tightening a policy takes effect on
+// existing sessions, while relaxing it does not extend them.
+func (m *Manager) evaluate(s *Session) {
+	idle, absolute := s.idle, s.absolute
+	pol, ok := m.policies[s.Scope]
+	if ok && pol.Realm == s.Realm {
+		ci, ca := pol.limits(s.Remember)
+		idle = min(idle, ci)
+		if t := s.CreatedAt.Add(ca); t.Before(absolute) {
+			absolute = t
+		}
+	}
+	exp := s.LastSeenAt.Add(idle)
+	if absolute.Before(exp) {
+		exp = absolute
+	}
+	s.ExpiresAt = exp
+	s.AbsoluteExpiresAt = absolute
+	s.Active = ok && pol.Realm == s.Realm && s.RevokedAt == nil && m.now().Before(exp)
+}
+
+func (m *Manager) get(ctx context.Context, where string, args ...any) (Session, error) {
+	return m.scan(m.db.QueryRowContext(ctx, "SELECT "+columns+" FROM sessions WHERE "+where, args...))
+}
+
+// Get returns a session by ID, live or not.
+func (m *Manager) Get(ctx context.Context, id string) (Session, error) {
+	if _, err := ids.ParseUUID(id); err != nil {
+		return Session{}, ErrNoSession
+	}
+	return m.get(ctx, "id = ?", id)
+}
+
+// Validate returns the live session of scope that token designates, and
+// records the access.
+func (m *Manager) Validate(ctx context.Context, scope, token string) (Session, error) {
+	hash, ok := hashToken(token)
+	if !ok {
+		return Session{}, ErrNoSession
+	}
+	s, err := m.get(ctx, "token_hash = ?", hash)
+	if err != nil {
+		return Session{}, err
+	}
+	if s.Scope != scope || !s.Active {
+		return Session{}, ErrNoSession
+	}
+	now := m.now()
+	if now.Sub(s.LastSeenAt) >= m.touchEvery {
+		if _, err := m.db.ExecContext(ctx,
+			"UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL", ms(now), s.ID); err != nil {
+			return Session{}, err
+		}
+		s.LastSeenAt = now
+		m.evaluate(&s)
+	}
+	return s, nil
+}
+
+// Rotate replaces the token of a live session, keeping its ID. The old
+// token stops working immediately.
+func (m *Manager) Rotate(ctx context.Context, id string) (Session, string, error) {
+	token, hash := newToken()
+	now := m.now()
+	res, err := m.db.ExecContext(ctx,
+		"UPDATE sessions SET token_hash = ?, rotated_at = ?, last_seen_at = ? WHERE id = ? AND revoked_at IS NULL",
+		hash, ms(now), ms(now), id)
+	if err != nil {
+		return Session{}, "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Session{}, "", ErrNoSession
+	}
+	s, err := m.get(ctx, "id = ?", id)
+	if err == nil && !s.Active {
+		err = ErrNoSession
+	}
+	return s, token, err
+}
+
+// Revoke ends one session. Revoking an already revoked session is not an
+// error.
+func (m *Manager) Revoke(ctx context.Context, id, reason string) error {
+	if _, err := ids.ParseUUID(id); err != nil {
+		return ErrNoSession
+	}
+	res, err := m.db.ExecContext(ctx,
+		"UPDATE sessions SET revoked_at = coalesce(revoked_at, ?), revoke_reason = coalesce(revoke_reason, ?) WHERE id = ?",
+		ms(m.now()), reason, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNoSession
+	}
+	m.log.Info("session revoked", "session_id", id, "reason", reason)
+	return nil
+}
+
+// RevokeUser ends every session of a user in a realm, except exceptID if
+// it is not empty, and returns how many were revoked.
+func (m *Manager) RevokeUser(ctx context.Context, realm, userID, exceptID, reason string) (int, error) {
+	res, err := m.db.ExecContext(ctx,
+		"UPDATE sessions SET revoked_at = ?, revoke_reason = ? WHERE realm = ? AND user_id = ? AND id != ? AND revoked_at IS NULL AND expires_at > ?",
+		ms(m.now()), reason, realm, userID, exceptID, ms(m.now()))
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		m.log.Info("user sessions revoked", "realm", realm, "user_id", userID, "count", n, "reason", reason)
+	}
+	return int(n), nil
+}
+
+// Filter selects sessions to list.
+type Filter struct {
+	Realm    string
+	UserID   string
+	Inactive bool // include expired and revoked sessions still stored
+}
+
+// List returns matching sessions, newest first.
+func (m *Manager) List(ctx context.Context, f Filter) ([]Session, error) {
+	q := "SELECT " + columns + " FROM sessions WHERE 1 = 1"
+	var args []any
+	if f.Realm != "" {
+		q += " AND realm = ?"
+		args = append(args, f.Realm)
+	}
+	if f.UserID != "" {
+		q += " AND user_id = ?"
+		args = append(args, f.UserID)
+	}
+	if !f.Inactive {
+		q += " AND revoked_at IS NULL AND expires_at > ?"
+		args = append(args, ms(m.now()))
+	}
+	q += " ORDER BY created_at DESC"
+	rows, err := m.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Session{}
+	for rows.Next() {
+		s, err := m.scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		if s.Active || f.Inactive {
+			out = append(out, s)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ActiveCounts returns the number of live sessions per user in a realm.
+func (m *Manager) ActiveCounts(ctx context.Context, realm string) (map[string]int, error) {
+	list, err := m.List(ctx, Filter{Realm: realm})
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for _, s := range list {
+		counts[s.UserID]++
+	}
+	return counts, nil
+}
+
+// Purge deletes records of sessions that ended (expired or were revoked)
+// more than retain ago, and returns how many were deleted. Expiry here is
+// the absolute expiry; idle-expired sessions are purged once that passes
+// too, which keeps the query simple and indexable.
+func (m *Manager) Purge(ctx context.Context, retain time.Duration) (int, error) {
+	cutoff := ms(m.now().Add(-retain))
+	res, err := m.db.ExecContext(ctx,
+		"DELETE FROM sessions WHERE expires_at < ? OR revoked_at < ?", cutoff, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// RunPurger purges old session records every interval until ctx ends.
+func (m *Manager) RunPurger(ctx context.Context, interval, retain time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			n, err := m.Purge(ctx, retain)
+			switch {
+			case err != nil && ctx.Err() == nil:
+				m.log.Error("purging sessions failed", "err", err)
+			case n > 0:
+				m.log.Info("purged ended sessions", "count", n)
+			}
+		}
+	}
+}
+
+func ms(t time.Time) int64     { return t.UnixMilli() }
+func fromMS(v int64) time.Time { return time.UnixMilli(v).UTC() }
+
+// PoliciesFromConfig derives the session policies of every configured scope.
+func PoliciesFromConfig(cfg *config.Config) map[string]Policy {
+	out := make(map[string]Policy, len(cfg.SessionScopes))
+	for name, sc := range cfg.SessionScopes {
+		out[name] = Policy{
+			Realm:            sc.Realm,
+			Idle:             sc.IdleTimeout.D(),
+			Absolute:         sc.AbsoluteTimeout.D(),
+			RememberIdle:     sc.RememberMeIdleTimeout.D(),
+			RememberAbsolute: sc.RememberMe.D(),
+		}
+	}
+	return out
+}

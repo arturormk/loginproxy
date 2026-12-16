@@ -12,6 +12,13 @@
 //	GET  /download    deterministic content of ?size= bytes, with Range support
 //	GET  /events      server-sent events, ?n= ticks one second apart
 //	GET  /leak        sets reserved response headers, which LoginProxy must strip
+//	GET  /login       sign-in form; POST /login renders the LoginProxy result
+//	POST /logout      LoginProxy logout endpoint
+//	POST /logout-all  LoginProxy "log out everywhere" endpoint
+//	GET  /account     password change form; POST /password renders the result
+//
+// Configure the POST endpoints as the application's LoginProxy endpoints
+// (see loginproxy.example.yaml).
 package main
 
 import (
@@ -52,6 +59,11 @@ func main() {
 	mux.HandleFunc("/download", app.download)
 	mux.HandleFunc("/events", app.events)
 	mux.HandleFunc("/leak", app.leak)
+	mux.HandleFunc("/login", app.login)
+	mux.HandleFunc("POST /logout", app.logout)
+	mux.HandleFunc("POST /logout-all", app.logoutAll)
+	mux.HandleFunc("GET /account", app.account)
+	mux.HandleFunc("POST /password", app.password)
 
 	ln, err := listenOn(*listen)
 	if err != nil {
@@ -123,6 +135,9 @@ code{background:#f2f2f2;padding:0 .25em}dt{font-weight:600}</style></head>
 <dt><a href="events?n=5">events</a></dt><dd>Five server-sent events, one per second.</dd>
 <dt><a href="leak">leak</a></dt><dd>Sets reserved response headers that LoginProxy must remove.</dd>
 </dl>
+<p>{{if .Authenticated}}<a href="/account">Account</a>
+<form method="post" action="/logout" style="display:inline"><button>Sign out</button></form>
+{{else}}<a href="/login">Sign in</a>{{end}}</p>
 <p><code>POST upload</code> streams the request body and reports its size and SHA-256;
 try <code>curl --data-binary @file</code>.</p>
 </body></html>
