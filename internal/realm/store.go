@@ -5,23 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
-	sqlite "modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
+	"loginproxy/internal/sqlitedb"
 )
 
-// applicationID marks a SQLite file as a LoginProxy realm database
-// ("LPRM"), so that a configuration mistake cannot make LoginProxy adopt an
-// unrelated database or a different kind of LoginProxy database.
-const applicationID = 0x4C50524D
+// realmSpec identifies realm databases ("LPRM"), so that a configuration
+// mistake cannot make LoginProxy adopt an unrelated database or a different
+// kind of LoginProxy database.
+var realmSpec = sqlitedb.Spec{ApplicationID: 0x4C50524D, Kind: "realm", Migrations: migrations}
 
-// migrations are applied in order; PRAGMA user_version records how many
-// have been applied. Never edit a released migration: append a new one.
 var migrations = []string{
 	// 1: accounts.
 	`
@@ -68,91 +61,29 @@ var ErrUsernameTaken = errors.New("username already in use")
 // errIDTaken signals a UUID collision with a live or deleted account.
 var errIDTaken = errors.New("user ID already allocated")
 
-// OpenStore opens or creates the realm database at path. A new database is
-// created with mode 0600 in a directory created with mode 0700. An existing
+// OpenStore opens or creates the realm database at path. An existing
 // database must belong to the named realm.
 func OpenStore(ctx context.Context, realmName, path string) (s *Store, created bool, err error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, false, err
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	switch {
-	case err == nil:
-		created = true
-		f.Close()
-	case errors.Is(err, os.ErrExist):
-		fi, err := os.Stat(path)
-		if err != nil {
-			return nil, false, err
-		}
-		if !fi.Mode().IsRegular() {
-			return nil, false, fmt.Errorf("%s is not a regular file", path)
-		}
-	default:
-		return nil, false, err
-	}
-
-	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "synchronous(FULL)")
-	// Write transactions take the write lock up front, so concurrent
-	// writers wait (busy_timeout) instead of failing on lock upgrade.
-	q.Set("_txlock", "immediate")
-	db, err := sql.Open("sqlite", path+"?"+q.Encode())
+	db, created, err := sqlitedb.Open(ctx, path, realmSpec)
 	if err != nil {
 		return nil, false, err
 	}
 	s = &Store{db: db, path: path}
-	if err := s.init(ctx, realmName); err != nil {
+	if err := s.claim(ctx, realmName); err != nil {
 		db.Close()
 		return nil, false, fmt.Errorf("%s: %w", path, err)
 	}
 	return s, created, nil
 }
 
-func (s *Store) init(ctx context.Context, realmName string) error {
+// claim records the realm name in a new database, or checks it in an
+// existing one.
+func (s *Store) claim(ctx context.Context, realmName string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
-	var appID, version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&appID); err != nil {
-		return err
-	}
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	switch {
-	case appID == 0 && version == 0:
-		var n int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
-			return err
-		}
-		if n != 0 {
-			return errors.New("not a LoginProxy realm database (it already contains other tables)")
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
-			return err
-		}
-	case appID != applicationID:
-		return errors.New("not a LoginProxy realm database")
-	case version > len(migrations):
-		return fmt.Errorf("database schema version %d is newer than this LoginProxy supports (%d)", version, len(migrations))
-	}
-
-	for v := version; v < len(migrations); v++ {
-		if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
-			return fmt.Errorf("migration %d: %w", v+1, err)
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", v+1)); err != nil {
-			return err
-		}
-	}
-
 	var owner string
 	err = tx.QueryRowContext(ctx, "SELECT value FROM realm_meta WHERE key = 'realm'").Scan(&owner)
 	switch {
@@ -219,19 +150,6 @@ func nullTime(v sql.NullInt64) *time.Time {
 
 func nullString(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
 
-func isUniqueViolation(err error, column string) bool {
-	var se *sqlite.Error
-	if !errors.As(err, &se) {
-		return false
-	}
-	if se.Code() != sqlite3.SQLITE_CONSTRAINT_UNIQUE && se.Code() != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
-		return false
-	}
-	// The message names the constraint, e.g.
-	// "UNIQUE constraint failed: users.username_key".
-	return strings.Contains(se.Error(), column)
-}
-
 func (s *Store) insert(ctx context.Context, r *record, key string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -252,9 +170,9 @@ func (s *Store) insert(ctx context.Context, r *record, key string) error {
 		r.ID, r.Username, key, nullString(r.passwordHash), r.Status,
 		toMillis(r.CreatedAt), toMillis(r.UpdatedAt), timeOrNull(r.PasswordChangedAt))
 	switch {
-	case isUniqueViolation(err, "users.username_key"):
+	case sqlitedb.IsUniqueViolation(err, "users.username_key"):
 		return ErrUsernameTaken
-	case isUniqueViolation(err, "users.id"):
+	case sqlitedb.IsUniqueViolation(err, "users.id"):
 		return errIDTaken
 	case err != nil:
 		return err
@@ -297,7 +215,7 @@ func (s *Store) list(ctx context.Context) ([]User, error) {
 // update runs a single-row UPDATE and maps "no rows" to ErrNotFound.
 func (s *Store) update(ctx context.Context, query string, args ...any) error {
 	res, err := s.db.ExecContext(ctx, query, args...)
-	if isUniqueViolation(err, "users.username_key") {
+	if sqlitedb.IsUniqueViolation(err, "users.username_key") {
 		return ErrUsernameTaken
 	}
 	if err != nil {
