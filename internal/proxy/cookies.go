@@ -4,7 +4,31 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"loginproxy/internal/session"
 )
+
+// takeBearer removes a LoginProxy access token from the Authorization
+// header and returns it. Other credentials (Basic, or bearer tokens the
+// application issued itself) are left in place for the application. ok is
+// false when an access token appears alongside other Authorization values,
+// which would make the request's identity ambiguous.
+func takeBearer(h http.Header) (token string, ok bool) {
+	vals := h.Values("Authorization")
+	for _, v := range vals {
+		scheme, cred, _ := strings.Cut(strings.TrimSpace(v), " ")
+		cred = strings.TrimSpace(cred)
+		if !strings.EqualFold(scheme, "Bearer") || !session.IsAccessToken(cred) {
+			continue
+		}
+		if len(vals) != 1 {
+			return "", false
+		}
+		h.Del("Authorization")
+		return cred, true
+	}
+	return "", true
+}
 
 // takeCookies removes every LoginProxy session cookie (of any scope) from
 // the request's Cookie headers, so that no application ever receives a

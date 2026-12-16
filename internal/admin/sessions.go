@@ -15,6 +15,7 @@ import (
 type User struct {
 	realm.User
 	ActiveSessions int `json:"active_sessions"`
+	ActiveTokens   int `json:"active_tokens"`
 }
 
 type sessionsResponse struct {
@@ -40,15 +41,18 @@ func (s *Server) withSessions(h http.HandlerFunc) http.HandlerFunc {
 // decorate adds active session counts to accounts.
 func (s *Server) decorate(ctx context.Context, rl *realm.Realm, users ...realm.User) ([]User, error) {
 	out := make([]User, len(users))
-	var counts map[string]int
+	var counts, tokens map[string]int
 	if s.sessions != nil && len(users) > 0 {
 		var err error
 		if counts, err = s.sessions.ActiveCounts(ctx, rl.Name()); err != nil {
 			return nil, err
 		}
+		if tokens, err = s.sessions.ActiveTokenCounts(ctx, rl.Name()); err != nil {
+			return nil, err
+		}
 	}
 	for i, u := range users {
-		out[i] = User{User: u, ActiveSessions: counts[u.ID]}
+		out[i] = User{User: u, ActiveSessions: counts[u.ID], ActiveTokens: tokens[u.ID]}
 	}
 	return out, nil
 }
@@ -60,6 +64,19 @@ func (s *Server) revokeUser(ctx context.Context, rl *realm.Realm, id, reason str
 		return 0, nil
 	}
 	return s.sessions.RevokeUser(ctx, rl.Name(), id, "", reason)
+}
+
+// revokeEverything ends every session and access token of an account, for
+// administrative changes that must lock it out completely.
+func (s *Server) revokeEverything(ctx context.Context, rl *realm.Realm, id, reason string) (sessions, tokens int, err error) {
+	if s.sessions == nil {
+		return 0, 0, nil
+	}
+	if sessions, err = s.sessions.RevokeUser(ctx, rl.Name(), id, "", reason); err != nil {
+		return 0, 0, err
+	}
+	tokens, err = s.sessions.RevokeUserTokens(ctx, rl.Name(), id, reason)
+	return sessions, tokens, err
 }
 
 // GET /v1/sessions?realm=R&user_id=ID&inactive=true

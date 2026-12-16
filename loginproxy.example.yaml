@@ -1,6 +1,6 @@
-# LoginProxy configuration — Milestone 3 schema.
+# LoginProxy configuration — Milestone 4 schema.
 #
-# Decoding is strict: unknown keys are rejected. Bearer tokens, session
+# Decoding is strict: unknown keys are rejected. Registration, session
 # variables and capabilities (BLUEPRINT §30) are added to the schema as the
 # corresponding milestones are implemented.
 #
@@ -107,6 +107,12 @@ applications:
     # Other origins allowed to submit to the endpoints (cross-origin
     # requests are otherwise refused with 403).
     # trusted_origins: ["https://www.example.com"]
+
+    # Accept LoginProxy access tokens (Authorization: Bearer lpt1_...)
+    # issued for this application's session scope, for scripts, CLIs, AI
+    # agents and service accounts. Issue them with
+    #   loginproxyctl token create --realm internal --scope main NAME
+    access_tokens: true
 
   # An application sharing the "main" sessions (single sign-on) that is
   # closed to anonymous users.

@@ -344,6 +344,7 @@ func TestSessionsConfigRejects(t *testing.T) {
 		{"absolute redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"https://evil.example/\"}}\n", "same host"},
 		{"protocol-relative redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"//evil.example/\"}}\n", "same host"},
 		{"bad origin", sessionsBase + scope + "applications: {a: {session_scope: s, trusted_origins: [\"https://x.example/path\"]}}\n", "must be an origin"},
+		{"tokens without scope", sessionsBase + "applications: {a: {access_tokens: true}}\n", "require a session_scope"},
 		{"bad rate limit", sessionsBase + "login_rate_limit: {lockout: 1h, max_lockout: 1m}\napplications: {a: {}}\n", "lockout"},
 	}
 	for _, c := range cases {

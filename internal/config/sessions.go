@@ -77,6 +77,10 @@ type Application struct {
 
 	Endpoints Endpoints `yaml:"endpoints"`
 
+	// AccessTokens makes the application accept LoginProxy access tokens
+	// (Authorization: Bearer lpt1_...) issued for its session scope.
+	AccessTokens bool `yaml:"access_tokens"`
+
 	// Derived during validation.
 	Endpoint map[string]string `yaml:"-"` // "POST /path" -> operation
 }
@@ -212,7 +216,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		if a.SessionScope != "" {
 			p.add("%s.authentication: \"none\" cannot be combined with a session scope", where)
 		}
-		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 || a.Realm != "" {
+		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 || a.Realm != "" || a.AccessTokens {
 			p.add("%s: authentication settings require a session_scope", where)
 		}
 		return

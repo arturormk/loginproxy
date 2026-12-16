@@ -43,6 +43,10 @@ var migrations = []string{
 		deleted_at INTEGER NOT NULL
 	) STRICT;
 	`,
+	// 2: service accounts (Milestone 4).
+	`
+	ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'service'));
+	`,
 }
 
 // Store is the SQLite persistence of one realm.
@@ -111,7 +115,7 @@ type record struct {
 	passwordHash string
 }
 
-const userColumns = `id, username, status, created_at, updated_at, password_changed_at, last_login_at, password_hash`
+const userColumns = `id, username, kind, status, created_at, updated_at, password_changed_at, last_login_at, password_hash`
 
 type scanner interface{ Scan(...any) error }
 
@@ -122,7 +126,7 @@ func scanRecord(row scanner) (*record, error) {
 		pwChanged, lastLogin sql.NullInt64
 		hash                 sql.NullString
 	)
-	err := row.Scan(&r.ID, &r.Username, &r.Status, &created, &updated, &pwChanged, &lastLogin, &hash)
+	err := row.Scan(&r.ID, &r.Username, &r.Kind, &r.Status, &created, &updated, &pwChanged, &lastLogin, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -165,9 +169,9 @@ func (s *Store) insert(ctx context.Context, r *record, key string) error {
 		return errIDTaken
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO users (id, username, username_key, password_hash, status, created_at, updated_at, password_changed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.Username, key, nullString(r.passwordHash), r.Status,
+		INSERT INTO users (id, username, username_key, kind, password_hash, status, created_at, updated_at, password_changed_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.Username, key, r.Kind, nullString(r.passwordHash), r.Status,
 		toMillis(r.CreatedAt), toMillis(r.UpdatedAt), timeOrNull(r.PasswordChangedAt))
 	switch {
 	case sqlitedb.IsUniqueViolation(err, "users.username_key"):

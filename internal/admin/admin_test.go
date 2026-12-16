@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -76,7 +77,7 @@ func start(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	sm, _, err := session.Open(ctx, filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{
-		"web":   {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour},
+		"web":   {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour, TokenApps: []string{"api", "cli"}},
 		"forum": {Realm: "community", Idle: time.Hour, Absolute: 24 * time.Hour},
 	}, logger)
 	if err != nil {
@@ -338,5 +339,120 @@ func TestAccountChangesRevokeSessions(t *testing.T) {
 	f.sessions.Create(ctx, "web", u.ID, false)
 	if err := c.DeleteUser(ctx, "internal", u.ID); err != nil || active(u.ID) != 0 {
 		t.Errorf("delete left sessions: %v", err)
+	}
+}
+
+func TestServiceAccountsAndTokens(t *testing.T) {
+	f := start(t)
+	c := f.client
+	svc, err := c.CreateServiceAccount(ctx, "internal", "backup-agent")
+	if err != nil || svc.Kind != realm.KindService || svc.HasPassword {
+		t.Fatalf("CreateServiceAccount = %+v, %v", svc, err)
+	}
+	if _, err := c.SetPassword(ctx, "internal", svc.ID, "s3cret-passw0rd"); apiCode(err) != "service_account" {
+		t.Errorf("password on service account: %v", err)
+	}
+
+	ct, err := c.CreateToken(ctx, "internal", svc.ID, CreateTokenRequest{Scope: "web", Name: "nightly backup", ExpiresIn: "30d"})
+	if err != nil || !strings.HasPrefix(ct.Secret, "lpt1_") || ct.Token.ExpiresAt == nil || ct.Token.Name != "nightly backup" {
+		t.Fatalf("CreateToken = %+v, %v", ct, err)
+	}
+	if got := ct.Token.ExpiresAt.Sub(ct.Token.CreatedAt); got != 30*24*time.Hour {
+		t.Errorf("lifetime %v", got)
+	}
+	never, err := c.CreateToken(ctx, "internal", svc.ID, CreateTokenRequest{Scope: "web", ExpiresIn: "never", Applications: []string{"cli"}})
+	if err != nil || never.Token.ExpiresAt != nil {
+		t.Errorf("never-expiring token %+v, %v", never, err)
+	}
+	def, _ := c.CreateToken(ctx, "internal", svc.ID, CreateTokenRequest{Scope: "web"})
+	if def.Token.ExpiresAt == nil || def.Token.ExpiresAt.Sub(def.Token.CreatedAt) != DefaultTokenLifetime {
+		t.Errorf("default lifetime: %+v", def.Token)
+	}
+
+	for _, bad := range []CreateTokenRequest{
+		{Scope: "forum"},                            // scope of another realm
+		{Scope: "nope"},                             // unknown scope
+		{Scope: "web", ExpiresIn: "soon"},           // bad lifetime
+		{Scope: "web", ExpiresIn: "0s"},             // zero lifetime
+		{Scope: "web", Applications: []string{"x"}}, // not a token application
+	} {
+		if _, err := c.CreateToken(ctx, "internal", svc.ID, bad); apiCode(err) != "invalid_token_request" {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+
+	got, _ := c.User(ctx, "internal", svc.ID)
+	if got.ActiveTokens != 3 {
+		t.Errorf("active tokens %d", got.ActiveTokens)
+	}
+	list, err := c.Tokens(ctx, "internal", svc.ID, false)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("Tokens = %d, %v", len(list), err)
+	}
+	if raw, _ := json.Marshal(list); strings.Contains(string(raw), ct.Secret[5:]) {
+		t.Error("token listing exposes a secret")
+	}
+
+	if err := c.RevokeToken(ctx, ct.Token.ID); err != nil {
+		t.Fatal(err)
+	}
+	if tk, _ := c.Token(ctx, ct.Token.ID); tk.Active || tk.RevokeReason != "admin" {
+		t.Errorf("revoked token %+v", tk)
+	}
+	if err := c.RevokeToken(ctx, "00000000-0000-4000-8000-000000000000"); apiCode(err) != "token_not_found" {
+		t.Errorf("unknown token: %v", err)
+	}
+	if n, err := c.RevokeUserTokens(ctx, "internal", svc.ID); err != nil || n != 2 {
+		t.Errorf("RevokeUserTokens = %d, %v", n, err)
+	}
+
+	logs := f.logs.String()
+	if strings.Contains(logs, ct.Secret[5:]) || strings.Contains(logs, never.Secret[5:]) {
+		t.Error("token secret logged")
+	}
+	if !strings.Contains(logs, "op=token.create") || !strings.Contains(logs, "op=token.revoke") {
+		t.Errorf("audit log:\n%s", logs)
+	}
+}
+
+func TestDisableAndDeleteRevokeTokens(t *testing.T) {
+	f := start(t)
+	c := f.client
+	u, _ := c.CreateUser(ctx, "internal", "arturo", ptr("s3cret-passw0rd"))
+	c.CreateToken(ctx, "internal", u.ID, CreateTokenRequest{Scope: "web"})
+	if _, err := c.SetPassword(ctx, "internal", u.ID, "another-passw0rd"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := c.User(ctx, "internal", u.ID); got.ActiveTokens != 1 {
+		t.Error("password reset revoked access tokens")
+	}
+	c.SetStatus(ctx, "internal", u.ID, realm.StatusDisabled)
+	if got, _ := c.User(ctx, "internal", u.ID); got.ActiveTokens != 0 {
+		t.Error("disable left access tokens")
+	}
+	if _, err := c.CreateToken(ctx, "internal", u.ID, CreateTokenRequest{Scope: "web"}); apiCode(err) != "user_disabled" {
+		t.Errorf("token for disabled account: %v", err)
+	}
+	c.SetStatus(ctx, "internal", u.ID, realm.StatusActive)
+	c.CreateToken(ctx, "internal", u.ID, CreateTokenRequest{Scope: "web"})
+	c.DeleteUser(ctx, "internal", u.ID)
+	if l, _ := f.sessions.Tokens(ctx, session.Filter{Realm: "internal", UserID: u.ID}); len(l) != 0 {
+		t.Error("delete left access tokens")
+	}
+	if _, err := c.CreateUser(ctx, "internal", "svc", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateUserKindValidation(t *testing.T) {
+	f := start(t)
+	err := f.client.do(ctx, http.MethodPost, usersPath("internal"),
+		CreateUserRequest{Username: "svc", Kind: "service", Password: ptr("s3cret-passw0rd")}, nil)
+	if apiCode(err) != "service_account" {
+		t.Errorf("service account with password: %v", err)
+	}
+	err = f.client.do(ctx, http.MethodPost, usersPath("internal"), CreateUserRequest{Username: "x", Kind: "robot"}, nil)
+	if apiCode(err) != "invalid_kind" {
+		t.Errorf("unknown kind: %v", err)
 	}
 }

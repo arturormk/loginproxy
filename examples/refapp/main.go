@@ -40,8 +40,10 @@ import (
 )
 
 const (
-	headerUserID    = "X-Auth-User-Id"
-	headerSessionID = "X-Auth-Session-Id"
+	headerUserID     = "X-Auth-User-Id"
+	headerSessionID  = "X-Auth-Session-Id"
+	headerCredential = "X-Auth-Credential"
+	headerUserKind   = "X-Auth-User-Kind"
 )
 
 func main() {
@@ -101,6 +103,8 @@ type identity struct {
 	Authenticated  bool   `json:"authenticated"`
 	UserID         string `json:"user_id,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
+	Credential     string `json:"credential,omitempty"` // session or access_token
+	UserKind       string `json:"user_kind,omitempty"`  // person or service
 	Host           string `json:"host"`
 	ForwardedFor   string `json:"forwarded_for,omitempty"`
 	ForwardedProto string `json:"forwarded_proto,omitempty"`
@@ -113,6 +117,8 @@ func (a *app) identity(r *http.Request) identity {
 		Authenticated:  uid != "",
 		UserID:         uid,
 		SessionID:      r.Header.Get(headerSessionID),
+		Credential:     r.Header.Get(headerCredential),
+		UserKind:       r.Header.Get(headerUserKind),
 		Host:           r.Host,
 		ForwardedFor:   r.Header.Get("X-Forwarded-For"),
 		ForwardedProto: r.Header.Get("X-Forwarded-Proto"),

@@ -27,6 +27,7 @@ type echo struct {
 	Headers   map[string]string `json:"headers"`
 	Cookie    string            `json:"cookie"`
 	Body      string            `json:"body"`
+	Auth      string            `json:"auth"`
 	BodyCType string            `json:"body_ctype"`
 }
 
@@ -87,6 +88,9 @@ applications:
     endpoints: {login: "POST /login"}
   locked401: {session_scope: web, authentication: required}
   plain: {}
+  api: {session_scope: web, access_tokens: true, endpoints: {logout: "POST /logout"}}
+  cli: {session_scope: web, authentication: required, access_tokens: true}
+  otherapi: {session_scope: other, access_tokens: true}
 routes:
   app: {application: app, upstream: %[2]q}
   sso: {application: sso, upstream: %[2]q}
@@ -94,6 +98,9 @@ routes:
   locked: {application: locked, upstream: %[2]q}
   locked401: {application: locked401, upstream: %[2]q}
   plain: {application: plain, upstream: %[2]q}
+  api: {application: api, upstream: %[2]q}
+  cli: {application: cli, upstream: %[2]q}
+  otherapi: {application: otherapi, upstream: %[2]q}
 `
 
 func newAuthEnv(t *testing.T) *authEnv {
@@ -106,7 +113,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 		e.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
 		ec := echo{Path: r.URL.Path, Headers: map[string]string{}, Cookie: r.Header.Get("Cookie"),
-			Body: string(body), BodyCType: r.Header.Get("Content-Type")}
+			Body: string(body), BodyCType: r.Header.Get("Content-Type"), Auth: r.Header.Get("Authorization")}
 		for k := range r.Header {
 			if protocol.IsReserved(k) {
 				ec.Headers[k] = r.Header.Get(k)
@@ -697,5 +704,174 @@ func TestSessionStoreFailureIsNotAnonymous(t *testing.T) {
 	// Anonymous requests to optional-auth applications are unaffected.
 	if r := e.req("app", "GET", "/", "", "", nil); r.status != 200 {
 		t.Errorf("anonymous status %d", r.status)
+	}
+}
+
+func (e *authEnv) token(scope, userID string, apps ...string) (session.AccessToken, string) {
+	e.t.Helper()
+	tok, secret, err := e.sessions.CreateToken(context.Background(), session.TokenRequest{
+		Scope: scope, UserID: userID, Name: "test", Applications: apps})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tok, secret
+}
+
+func bearer(secret string) map[string]string {
+	return map[string]string{"Authorization": "Bearer " + secret}
+}
+
+func TestAccessTokenAuthentication(t *testing.T) {
+	e := newAuthEnv(t)
+	svc, err := e.realm.CreateServiceAccount(context.Background(), "backup-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, secret := e.token("web", svc.ID)
+
+	r := e.req("api", "GET", "/data", "", "", bearer(secret))
+	h := r.echo.Headers
+	if r.status != 200 || h["X-Auth-User-Id"] != svc.ID || h["X-Auth-Session-Id"] != tok.ID ||
+		h["X-Auth-Credential"] != "access_token" || h["X-Auth-User-Kind"] != "service" {
+		t.Fatalf("token request: %d %v", r.status, h)
+	}
+	if r.echo.Auth != "" || strings.Contains(r.raw, secret) {
+		t.Error("access token reached the application")
+	}
+	if r.header.Get("Cache-Control") != "private" || r.token(cookieName) != "-" {
+		t.Errorf("response headers %v", r.header)
+	}
+	// The session reference is stable across requests.
+	if r2 := e.req("api", "GET", "/data", "", "", bearer(secret)); r2.echo.Headers["X-Auth-Session-Id"] != tok.ID {
+		t.Error("token session reference changed")
+	}
+	// Required mode accepts the token; lower-case scheme is fine.
+	if r := e.req("cli", "GET", "/x", "", "", map[string]string{"Authorization": "bearer " + secret}); r.status != 200 || r.echo.Headers["X-Auth-User-Id"] != svc.ID {
+		t.Errorf("required app: %d %v", r.status, r.echo.Headers)
+	}
+}
+
+func TestAccessTokenRefusals(t *testing.T) {
+	e := newAuthEnv(t)
+	u := e.user("arturo", "example-password")
+	_, secret := e.token("web", u.ID)
+	_, cliOnly := e.token("web", u.ID, "cli")
+	before := e.downstreamHits()
+
+	cases := []struct {
+		name, route string
+		hdr         map[string]string
+		status      int
+		wwwAuth     string
+	}{
+		{"invalid", "api", bearer("lpt1_" + strings.Repeat("A", 43)), 401, `error="invalid_token"`},
+		{"malformed", "api", bearer("lpt1_short"), 401, `error="invalid_token"`},
+		{"app without tokens", "app", bearer(secret), 401, `error="invalid_token"`},
+		{"app without auth", "plain", bearer(secret), 401, `error="invalid_token"`},
+		{"other scope", "otherapi", bearer(secret), 403, `error="insufficient_scope"`},
+		{"restricted to cli", "api", bearer(cliOnly), 403, `error="insufficient_scope"`},
+		{"endpoint", "api", bearer(secret), 400, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			method, path := "GET", "/"
+			if c.name == "endpoint" {
+				method, path = "POST", "/logout"
+			}
+			r := e.req(c.route, method, path, "", "", c.hdr)
+			if r.status != c.status || !strings.Contains(r.header.Get("WWW-Authenticate"), c.wwwAuth) {
+				t.Errorf("status %d, WWW-Authenticate %q", r.status, r.header.Get("WWW-Authenticate"))
+			}
+		})
+	}
+	if e.downstreamHits() != before {
+		t.Error("a refused token request reached an application")
+	}
+	if r := e.req("cli", "GET", "/", "", "", nil); r.status != 401 || r.header.Get("WWW-Authenticate") != "Bearer" {
+		t.Errorf("anonymous on token app: %d %q", r.status, r.header.Get("WWW-Authenticate"))
+	}
+	if logs := e.logs.String(); strings.Contains(logs, secret[5:]) || strings.Contains(logs, cliOnly[5:]) {
+		t.Error("token secret in logs")
+	}
+}
+
+func TestAuthorizationHeaderHandling(t *testing.T) {
+	e := newAuthEnv(t)
+	u := e.user("arturo", "example-password")
+	_, secret := e.token("web", u.ID)
+
+	// Credentials that are not LoginProxy access tokens belong to the
+	// application and pass through untouched; the request is anonymous.
+	for _, v := range []string{"Bearer app-issued-token", "Basic dXNlcjpwYXNz"} {
+		r := e.req("api", "GET", "/", "", "", map[string]string{"Authorization": v})
+		if r.status != 200 || r.echo.Auth != v || r.echo.Headers["X-Auth-User-Id"] != "" {
+			t.Errorf("%s: %d auth %q headers %v", v, r.status, r.echo.Auth, r.echo.Headers)
+		}
+	}
+
+	// An access token next to another Authorization value is ambiguous.
+	req, _ := http.NewRequest("GET", e.srv.URL+"/", nil)
+	req.Header.Set("X-Gateway-Route", "api")
+	req.Header.Add("Authorization", "Bearer "+secret)
+	req.Header.Add("Authorization", "Basic dXNlcjpwYXNz")
+	res, err := noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Errorf("two Authorization headers: %d", res.StatusCode)
+	}
+}
+
+func TestAccessTokenWinsOverCookie(t *testing.T) {
+	e := newAuthEnv(t)
+	person := e.user("arturo", "example-password")
+	svc, _ := e.realm.CreateServiceAccount(context.Background(), "robot")
+	cookie := e.login("app", "arturo", "example-password", nil).token(cookieName)
+	tok, secret := e.token("web", svc.ID)
+
+	hdr := map[string]string{"Authorization": "Bearer " + secret, "Cookie": cookieName + "=" + cookie + "; keep=1"}
+	r := e.req("api", "GET", "/", "", "", hdr)
+	if r.echo.Headers["X-Auth-User-Id"] != svc.ID || r.echo.Headers["X-Auth-Session-Id"] != tok.ID || r.echo.Cookie != "keep=1" {
+		t.Errorf("mixed credentials: %v cookie %q", r.echo.Headers, r.echo.Cookie)
+	}
+	// The cookie session is untouched and still identifies the person.
+	if r := e.req("api", "GET", "/", "", "", withCookie(cookie)); r.echo.Headers["X-Auth-User-Id"] != person.ID ||
+		r.echo.Headers["X-Auth-Credential"] != "session" || r.echo.Headers["X-Auth-User-Kind"] != "person" {
+		t.Errorf("cookie session: %v", r.echo.Headers)
+	}
+}
+
+func TestAccessTokenOfDisabledAccount(t *testing.T) {
+	e := newAuthEnv(t)
+	svc, _ := e.realm.CreateServiceAccount(context.Background(), "robot")
+	tok, secret := e.token("web", svc.ID)
+	e.realm.SetStatus(context.Background(), svc.ID, realm.StatusDisabled)
+	if r := e.req("api", "GET", "/", "", "", bearer(secret)); r.status != 401 {
+		t.Errorf("disabled account: %d", r.status)
+	}
+	e.realm.SetStatus(context.Background(), svc.ID, realm.StatusActive)
+	if r := e.req("api", "GET", "/", "", "", bearer(secret)); r.status != 401 {
+		t.Error("token came back after re-enabling the account")
+	}
+	if got, _ := e.sessions.Token(context.Background(), tok.ID); got.RevokeReason != session.ReasonUserDisabled {
+		t.Errorf("revoke reason %q", got.RevokeReason)
+	}
+}
+
+func TestLogoutLeavesNoIdentityFragments(t *testing.T) {
+	e := newAuthEnv(t)
+	e.user("arturo", "example-password")
+	tok := e.login("app", "arturo", "example-password", nil).token(cookieName)
+	r := e.req("app", "POST", "/logout", "", "", withCookie(tok))
+	for _, k := range []string{"X-Auth-User-Id", "X-Auth-Session-Id", "X-Auth-Credential", "X-Auth-User-Kind"} {
+		if v := r.echo.Headers[k]; v != "" {
+			t.Errorf("%s = %q after logout", k, v)
+		}
+	}
+	r = e.login("app", "arturo", "wrong-password", withCookie(e.login("app", "arturo", "example-password", nil).token(cookieName)))
+	if len(r.echo.Headers["X-Auth-User-Kind"]) != 0 || len(r.echo.Headers["X-Auth-Credential"]) != 0 {
+		t.Errorf("failed login leaked identity fragments: %v", r.echo.Headers)
 	}
 }

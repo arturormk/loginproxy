@@ -10,6 +10,18 @@ import "strings"
 const (
 	HeaderUserID    = "X-Auth-User-Id"
 	HeaderSessionID = "X-Auth-Session-Id"
+	// HeaderCredential says how the request authenticated: "session"
+	// (browser cookie) or "access_token" (bearer token). With an access
+	// token, HeaderSessionID is the token's stable UUID.
+	HeaderCredential = "X-Auth-Credential"
+	// HeaderUserKind is "person" or "service".
+	HeaderUserKind = "X-Auth-User-Kind"
+)
+
+// Credential types reported in HeaderCredential.
+const (
+	CredentialSession     = "session"
+	CredentialAccessToken = "access_token"
 )
 
 // Authentication operation headers, inserted into forwarded requests to

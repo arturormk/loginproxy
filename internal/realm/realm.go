@@ -31,11 +31,27 @@ func ParseStatus(s string) (Status, error) {
 	return "", fmt.Errorf("invalid status %q", s)
 }
 
+// Kind distinguishes accounts of people from service accounts.
+type Kind string
+
+const (
+	// KindPerson accounts log in with a password and may hold access tokens.
+	KindPerson Kind = "person"
+	// KindService accounts never have a password; they authenticate only
+	// with access tokens (BLUEPRINT §18).
+	KindService Kind = "service"
+)
+
+// ErrServiceAccount is returned when a password operation is attempted on a
+// service account.
+var ErrServiceAccount = errors.New("service accounts have no password")
+
 // User is an authentication account as seen by administrators. It never
 // carries the password hash.
 type User struct {
 	ID                string     `json:"id"`
 	Username          string     `json:"username"`
+	Kind              Kind       `json:"kind"`
 	Status            Status     `json:"status"`
 	HasPassword       bool       `json:"has_password"`
 	CreatedAt         time.Time  `json:"created_at"`
@@ -51,8 +67,8 @@ var ErrInvalidCredentials = errors.New("invalid credentials")
 
 // AuthError records why an authentication attempt failed.
 type AuthError struct {
-	// Reason is one of: unknown_user, no_password, wrong_password,
-	// disabled, invalid_password.
+	// Reason is one of: unknown_user, no_password, service_account,
+	// wrong_password, disabled, invalid_password.
 	Reason string
 	// UserID is set when the attempted account exists.
 	UserID string
@@ -108,6 +124,16 @@ func (r *Realm) Close() error { return r.store.Close() }
 // CreateUser creates an active account. A nil password creates an account
 // that cannot authenticate until a password is set.
 func (r *Realm) CreateUser(ctx context.Context, username string, pw *string) (User, error) {
+	return r.create(ctx, username, KindPerson, pw)
+}
+
+// CreateServiceAccount creates an active service account. It can never
+// have a password and authenticates only with access tokens.
+func (r *Realm) CreateServiceAccount(ctx context.Context, username string) (User, error) {
+	return r.create(ctx, username, KindService, nil)
+}
+
+func (r *Realm) create(ctx context.Context, username string, kind Kind, pw *string) (User, error) {
 	key, err := r.usernames.Check(username)
 	if err != nil {
 		return User{}, err
@@ -115,6 +141,7 @@ func (r *Realm) CreateUser(ctx context.Context, username string, pw *string) (Us
 	now := r.now()
 	rec := &record{User: User{
 		Username:  username,
+		Kind:      kind,
 		Status:    StatusActive,
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -144,7 +171,7 @@ func (r *Realm) CreateUser(ctx context.Context, username string, pw *string) (Us
 	if err != nil {
 		return User{}, err
 	}
-	r.log.Info("user created", "user_id", rec.ID, "has_password", rec.HasPassword)
+	r.log.Info("user created", "user_id", rec.ID, "kind", rec.Kind, "has_password", rec.HasPassword)
 	return rec.User, nil
 }
 
@@ -194,13 +221,16 @@ func (r *Realm) Rename(ctx context.Context, id, username string) (User, error) {
 	return r.User(ctx, id)
 }
 
-// SetPassword sets a new password, subject to the realm's policy. This is
-// the administrative reset; self-service changes verify the old password
-// first (Milestone 3). Session revocation follows in Milestone 3.
+// SetPassword sets a new password, subject to the realm's policy. Callers
+// verify the old password first for self-service changes and revoke
+// sessions as appropriate.
 func (r *Realm) SetPassword(ctx context.Context, id, pw string) (User, error) {
 	u, err := r.User(ctx, id)
 	if err != nil {
 		return User{}, err
+	}
+	if u.Kind == KindService {
+		return User{}, ErrServiceAccount
 	}
 	n, err := r.passwords.Check(pw, u.Username)
 	if err != nil {
@@ -284,11 +314,15 @@ func (r *Realm) verify(ctx context.Context, lookup func() (*record, error), pw s
 	if err != nil {
 		return User{}, err
 	}
-	if !rec.HasPassword {
+	if !rec.HasPassword || rec.Kind == KindService {
 		if err := r.hasher.VerifyDummy(ctx, n); err != nil {
 			return User{}, err
 		}
-		return User{}, &AuthError{Reason: "no_password", UserID: rec.ID}
+		reason := "no_password"
+		if rec.Kind == KindService {
+			reason = "service_account"
+		}
+		return User{}, &AuthError{Reason: reason, UserID: rec.ID}
 	}
 
 	ok, rehash, err := r.hasher.Verify(ctx, n, rec.passwordHash)

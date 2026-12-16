@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -39,7 +40,9 @@ commands:
   user list    --realm R                   list accounts
   user show    --realm R (NAME | --id ID)  show one account
   user create  --realm R NAME              create an account (prompts for a password)
-               [--no-password | --password-stdin]
+               [--no-password | --password-stdin | --service]
+                                           --service: a service account, which has
+                                           no password and uses access tokens
   user passwd  --realm R (NAME | --id ID)  set a new password
                [--password-stdin]
   user rename  --realm R (NAME | --id ID) NEWNAME
@@ -53,6 +56,14 @@ commands:
   session revoke ID                        end one session
   session revoke-all --realm R (NAME | --id ID)
                                            end every session of an account
+  token create --realm R --scope S (NAME | --id ID)
+               [--name LABEL] [--expires 90d|never] [--app APP]...
+                                           issue an access token; only the secret
+                                           is printed on stdout, once
+  token list   [--realm R [NAME | --id ID]] [--all]
+  token show   ID
+  token revoke ID
+  token revoke-all --realm R (NAME | --id ID)
   config check [--config PATH]             validate a configuration file
   version                                  print the version
 
@@ -135,6 +146,12 @@ func run(ctx context.Context, args []string, e *env) int {
 			break
 		}
 		err = sessionCmd(ctx, rest[0], rest[1:], e)
+	case "token":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = tokenCmd(ctx, rest[0], rest[1:], e)
 	default:
 		err = errUsage
 	}
@@ -166,6 +183,7 @@ type opts struct {
 	passwordStdin bool
 	yes           bool
 	all           bool
+	service       bool
 	args          []string
 }
 
@@ -262,6 +280,7 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 		case "create":
 			o.fs.BoolVar(&o.noPassword, "no-password", false, "")
 			o.fs.BoolVar(&o.passwordStdin, "password-stdin", false, "")
+			o.fs.BoolVar(&o.service, "service", false, "")
 		case "passwd":
 			o.fs.BoolVar(&o.passwordStdin, "password-stdin", false, "")
 		case "delete":
@@ -291,8 +310,15 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 		return printUsers(e.stdout, o.realm, users)
 
 	case "create":
-		if len(o.args) != 1 || (o.noPassword && o.passwordStdin) {
+		if len(o.args) != 1 || (o.noPassword && o.passwordStdin) || (o.service && (o.noPassword || o.passwordStdin)) {
 			return errUsage
+		}
+		if o.service {
+			u, err := c.CreateServiceAccount(ctx, o.realm, o.args[0])
+			if err != nil {
+				return err
+			}
+			return report(e, o, u, "created service account %s (%s)\n", u.Username, u.ID)
 		}
 		var pw *string
 		if !o.noPassword {
@@ -373,7 +399,7 @@ func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 			return err
 		}
 		if st == realm.StatusDisabled {
-			return report(e, o, u, "%s (%s) is now disabled; all of its sessions were ended\n", u.Username, u.ID)
+			return report(e, o, u, "%s (%s) is now disabled; all of its sessions and access tokens were ended\n", u.Username, u.ID)
 		}
 		return report(e, o, u, "%s (%s) is now %s\n", u.Username, u.ID, u.Status)
 
@@ -415,14 +441,14 @@ func fmtTime(t *time.Time) string {
 
 func printUsers(w io.Writer, realmName string, users []admin.User) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "USERNAME\tID\tSTATUS\tPASSWORD\tSESSIONS\tCREATED\tLAST LOGIN")
+	fmt.Fprintln(tw, "USERNAME\tID\tKIND\tSTATUS\tPASSWORD\tSESSIONS\tTOKENS\tCREATED\tLAST LOGIN")
 	for _, u := range users {
 		pw := "set"
 		if !u.HasPassword {
 			pw = "none"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-			u.Username, u.ID, u.Status, pw, u.ActiveSessions, fmtTime(&u.CreatedAt), fmtTime(u.LastLoginAt))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
+			u.Username, u.ID, u.Kind, u.Status, pw, u.ActiveSessions, u.ActiveTokens, fmtTime(&u.CreatedAt), fmtTime(u.LastLoginAt))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -434,11 +460,15 @@ func printUsers(w io.Writer, realmName string, users []admin.User) error {
 func printUser(w io.Writer, realmName string, u admin.User) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	pw := "set (changed " + fmtTime(u.PasswordChangedAt) + ")"
-	if !u.HasPassword {
+	switch {
+	case u.Kind == realm.KindService:
+		pw = "none (service account: access tokens only)"
+	case !u.HasPassword:
 		pw = "none (cannot log in)"
 	}
 	fmt.Fprintf(tw, "username:\t%s\n", u.Username)
 	fmt.Fprintf(tw, "id:\t%s\n", u.ID)
+	fmt.Fprintf(tw, "kind:\t%s\n", u.Kind)
 	fmt.Fprintf(tw, "realm:\t%s\n", realmName)
 	fmt.Fprintf(tw, "status:\t%s\n", u.Status)
 	fmt.Fprintf(tw, "password:\t%s\n", pw)
@@ -446,6 +476,7 @@ func printUser(w io.Writer, realmName string, u admin.User) error {
 	fmt.Fprintf(tw, "updated:\t%s\n", fmtTime(&u.UpdatedAt))
 	fmt.Fprintf(tw, "last login:\t%s\n", fmtTime(u.LastLoginAt))
 	fmt.Fprintf(tw, "sessions:\t%d active\n", u.ActiveSessions)
+	fmt.Fprintf(tw, "access tokens:\t%d active\n", u.ActiveTokens)
 	return tw.Flush()
 }
 
@@ -558,7 +589,11 @@ func configCheck(args []string, e *env) int {
 		if a["authentication"] == config.AuthNone {
 			continue
 		}
-		fmt.Fprintf(e.stdout, "  app   %-20s scope %-26s authentication %s\n", a["application"], a["session_scope"], a["authentication"])
+		tokens := ""
+		if a["access_tokens"] == "true" {
+			tokens = ", access tokens"
+		}
+		fmt.Fprintf(e.stdout, "  app   %-20s scope %-26s authentication %s%s\n", a["application"], a["session_scope"], a["authentication"], tokens)
 	}
 	if cfg.Sessions.Database != "" {
 		fmt.Fprintf(e.stdout, "  sessions database %s\n", cfg.Sessions.Database)
@@ -609,7 +644,8 @@ func appSummary(cfg *config.Config) []map[string]string {
 	out := []map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(cfg.Applications)) {
 		a := cfg.Applications[name]
-		out = append(out, map[string]string{"application": name, "session_scope": a.SessionScope, "authentication": a.Authentication})
+		out = append(out, map[string]string{"application": name, "session_scope": a.SessionScope,
+			"authentication": a.Authentication, "access_tokens": strconv.FormatBool(a.AccessTokens)})
 	}
 	return out
 }

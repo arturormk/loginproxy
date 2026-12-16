@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,6 +48,24 @@ var spec = sqlitedb.Spec{
 		CREATE INDEX sessions_user ON sessions (realm, user_id);
 		CREATE INDEX sessions_expiry ON sessions (expires_at);
 		`,
+		// 2: access tokens (Milestone 4).
+		`
+		CREATE TABLE access_tokens (
+			id            TEXT PRIMARY KEY,
+			token_hash    BLOB NOT NULL UNIQUE,
+			name          TEXT NOT NULL,
+			scope         TEXT NOT NULL,
+			realm         TEXT NOT NULL,
+			user_id       TEXT NOT NULL,
+			applications  TEXT NOT NULL,     -- comma-separated; empty: every token application of the scope
+			created_at    INTEGER NOT NULL,
+			expires_at    INTEGER,           -- NULL: never
+			last_used_at  INTEGER,
+			revoked_at    INTEGER,
+			revoke_reason TEXT
+		) STRICT;
+		CREATE INDEX access_tokens_user ON access_tokens (realm, user_id);
+		`,
 	},
 }
 
@@ -56,6 +76,9 @@ type Policy struct {
 	Absolute         time.Duration
 	RememberIdle     time.Duration // zero: remember me disabled
 	RememberAbsolute time.Duration
+	// TokenApps lists the applications of the scope that accept access
+	// tokens.
+	TokenApps []string
 }
 
 func (p Policy) limits(remember bool) (idle, absolute time.Duration) {
@@ -148,21 +171,27 @@ const (
 	tokenLen    = len(tokenPrefix) + 43
 )
 
-func newToken() (string, []byte) {
+func newToken() (string, []byte) { return newSecret(tokenPrefix) }
+
+func newSecret(prefix string) (string, []byte) {
 	var b [32]byte
 	_, _ = rand.Read(b[:])
-	t := tokenPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+	t := prefix + base64.RawURLEncoding.EncodeToString(b[:])
 	h := sha256.Sum256([]byte(t))
 	return t, h[:]
 }
 
-// hashToken validates a token's shape and returns its hash. A plain SHA-256
-// suffices: tokens carry 256 random bits, so there is nothing to brute-force.
-func hashToken(t string) ([]byte, bool) {
-	if len(t) != tokenLen || !strings.HasPrefix(t, tokenPrefix) {
+// hashToken validates a session token's shape and returns its hash.
+func hashToken(t string) ([]byte, bool) { return hashSecret(tokenPrefix, t) }
+
+// hashSecret validates a secret's shape and returns its hash. A plain
+// SHA-256 suffices: secrets carry 256 random bits, so there is nothing to
+// brute-force.
+func hashSecret(prefix, t string) ([]byte, bool) {
+	if len(t) != len(prefix)+43 || !strings.HasPrefix(t, prefix) {
 		return nil, false
 	}
-	if _, err := base64.RawURLEncoding.Strict().DecodeString(t[len(tokenPrefix):]); err != nil {
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(t[len(prefix):]); err != nil {
 		return nil, false
 	}
 	h := sha256.Sum256([]byte(t))
@@ -395,7 +424,7 @@ func (m *Manager) ActiveCounts(ctx context.Context, realm string) (map[string]in
 	return counts, nil
 }
 
-// Purge deletes records of sessions that ended (expired or were revoked)
+// Purge deletes records of sessions and access tokens that ended (expired or were revoked)
 // more than retain ago, and returns how many were deleted. Expiry here is
 // the absolute expiry; idle-expired sessions are purged once that passes
 // too, which keeps the query simple and indexable.
@@ -407,7 +436,13 @@ func (m *Manager) Purge(ctx context.Context, retain time.Duration) (int, error) 
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
-	return int(n), nil
+	res, err = m.db.ExecContext(ctx,
+		"DELETE FROM access_tokens WHERE expires_at < ? OR revoked_at < ?", cutoff, cutoff)
+	if err != nil {
+		return int(n), err
+	}
+	t, _ := res.RowsAffected()
+	return int(n + t), nil
 }
 
 // RunPurger purges old session records every interval until ctx ends.
@@ -424,7 +459,7 @@ func (m *Manager) RunPurger(ctx context.Context, interval, retain time.Duration)
 			case err != nil && ctx.Err() == nil:
 				m.log.Error("purging sessions failed", "err", err)
 			case n > 0:
-				m.log.Info("purged ended sessions", "count", n)
+				m.log.Info("purged ended sessions and access tokens", "count", n)
 			}
 		}
 	}
@@ -437,13 +472,19 @@ func fromMS(v int64) time.Time { return time.UnixMilli(v).UTC() }
 func PoliciesFromConfig(cfg *config.Config) map[string]Policy {
 	out := make(map[string]Policy, len(cfg.SessionScopes))
 	for name, sc := range cfg.SessionScopes {
-		out[name] = Policy{
+		pol := Policy{
 			Realm:            sc.Realm,
 			Idle:             sc.IdleTimeout.D(),
 			Absolute:         sc.AbsoluteTimeout.D(),
 			RememberIdle:     sc.RememberMeIdleTimeout.D(),
 			RememberAbsolute: sc.RememberMe.D(),
 		}
+		for _, app := range slices.Sorted(maps.Keys(cfg.Applications)) {
+			if a := cfg.Applications[app]; a.SessionScope == name && a.AccessTokens {
+				pol.TokenApps = append(pol.TokenApps, app)
+			}
+		}
+		out[name] = pol
 	}
 	return out
 }

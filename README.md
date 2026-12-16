@@ -9,7 +9,8 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
 do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 3 (browser sessions).** The following work:
+> **Status: Milestone 4 (multiple applications and programmatic access).**
+> The following work:
 >
 > - routing, trusted ingress, header sanitisation and streaming proxying
 > - realms, accounts and Argon2id password hashing
@@ -17,9 +18,10 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 > - shared-session single sign-on, and LoginProxy-enforced required
 >   authentication
 > - CSRF protection and rate limiting on authentication endpoints
+> - opaque access tokens for scripts, agents and service accounts
 > - administration through `loginproxyctl`
 >
-> Bearer tokens (M4) and session variables (M6) do not exist yet. Not for
+> Registration (M5) and session variables (M6) do not exist yet. Not for
 > production use.
 
 ## Layout
@@ -100,8 +102,20 @@ loginproxyctl session revoke SESSION-UUID
 loginproxyctl session revoke-all --realm internal arturo
 ```
 
-Disabling or deleting an account, or resetting its password, ends all of its
-sessions immediately.
+Disabling or deleting an account ends all of its sessions and access tokens
+immediately; resetting its password ends its sessions.
+
+Programmatic clients use access tokens, in applications configured with
+`access_tokens: true`:
+
+```sh
+loginproxyctl user create --realm internal --service backup-agent
+TOKEN=$(loginproxyctl token create --realm internal --scope main \
+        --name nightly --expires 90d backup-agent)
+curl -H "Authorization: Bearer $TOKEN" -H 'X-Gateway-Route: demo' localhost:9000/whoami
+loginproxyctl token list --realm internal backup-agent
+loginproxyctl token revoke TOKEN-UUID
+```
 
 Run `loginproxyctl help` for every command. Passwords can also be piped in
 with `--password-stdin`; they are never accepted as command-line arguments.

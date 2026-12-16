@@ -25,7 +25,8 @@ func newManager(t *testing.T) (*Manager, *clock) {
 	t.Helper()
 	m, created, err := Open(ctx, filepath.Join(t.TempDir(), "sessions.sqlite"), map[string]Policy{
 		"web": {Realm: "internal", Idle: time.Hour, Absolute: 8 * time.Hour,
-			RememberIdle: 7 * 24 * time.Hour, RememberAbsolute: 30 * 24 * time.Hour},
+			RememberIdle: 7 * 24 * time.Hour, RememberAbsolute: 30 * 24 * time.Hour,
+			TokenApps: []string{"api", "cli"}},
 		"other":     {Realm: "internal", Idle: time.Hour, Absolute: 8 * time.Hour},
 		"community": {Realm: "community", Idle: time.Hour, Absolute: 8 * time.Hour},
 	}, nil)

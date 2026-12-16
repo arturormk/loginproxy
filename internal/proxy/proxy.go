@@ -65,6 +65,7 @@ type app struct {
 	loginRedirect string
 	endpoints     map[string]string
 	csrf          *http.CrossOriginProtection
+	accessTokens  bool
 }
 
 // forwardInfo carries what ServeHTTP decided about a request to the Rewrite
@@ -76,7 +77,7 @@ type forwardInfo struct {
 	host       string
 
 	// Identity, inserted as trusted headers.
-	userID, sessionID string
+	userID, sessionID, credential, userKind string
 
 	// Authentication operation metadata.
 	operation, result, reason, detail string
@@ -132,6 +133,7 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 			a.publicPaths = ac.PublicPaths
 			a.loginRedirect = ac.LoginRedirect
 			a.endpoints = ac.Endpoint
+			a.accessTokens = ac.AccessTokens
 			if deps.Realms != nil {
 				a.realm, _ = deps.Realms.Get(sc.Realm)
 			}
@@ -201,8 +203,14 @@ func (fi *forwardInfo) apply(h http.Header) {
 			h.Set(k, v)
 		}
 	}
-	set(protocol.HeaderUserID, fi.userID)
-	set(protocol.HeaderSessionID, fi.sessionID)
+	// Identity headers go out together or not at all: an operation that
+	// drops the identity (failed login, logout) must not leave fragments.
+	if fi.userID != "" {
+		set(protocol.HeaderUserID, fi.userID)
+		set(protocol.HeaderSessionID, fi.sessionID)
+		set(protocol.HeaderCredential, fi.credential)
+		set(protocol.HeaderUserKind, fi.userKind)
+	}
 	set(protocol.HeaderOperation, fi.operation)
 	set(protocol.HeaderResult, fi.result)
 	set(protocol.HeaderResultReason, fi.reason)
@@ -383,18 +391,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sanitizeRequestHeaders(out.Header, p.routeHeader)
 
 	// 4-10. Authenticate, apply the application's policy, run
-	// authentication operations. Session cookies never reach applications.
+	// authentication operations. Session cookies and access tokens never
+	// reach applications.
 	a := rt.app
+	bearer, ok := takeBearer(out.Header)
+	if !ok {
+		p.log.Warn("rejected request with ambiguous Authorization headers", "route", rt.id)
+		httpErrorMsg(w, http.StatusBadRequest, "ambiguous Authorization header")
+		return
+	}
+	var cookies []string
 	if len(p.ourCookies) > 0 {
 		name := ""
 		if a.mode != config.AuthNone {
 			name = a.cookieName
 		}
-		tokens := takeCookies(out.Header, p.ourCookies, name)
-		if a.mode != config.AuthNone {
-			if !p.authenticate(w, out, a, fi, tokens) {
-				return
-			}
+		cookies = takeCookies(out.Header, p.ourCookies, name)
+	}
+	switch {
+	case bearer != "":
+		// An access token is the request's only credential; session
+		// cookies sent alongside it are ignored (ADR 0010).
+		if !p.authenticateToken(w, out, a, fi, bearer) {
+			return
+		}
+	case a.mode != config.AuthNone:
+		if !p.authenticate(w, out, a, fi, cookies) {
+			return
 		}
 	}
 

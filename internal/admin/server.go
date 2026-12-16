@@ -16,9 +16,18 @@
 //	GET    /v1/sessions[?realm=R&user_id=ID&inactive=true]
 //	GET    /v1/sessions/{id}
 //	DELETE /v1/sessions/{id}
+//	POST   /v1/realms/{realm}/users/{id}/tokens    {"scope", "name"?, "expires_in"?, "applications"?} -> {"token", "secret"}
+//	DELETE /v1/realms/{realm}/users/{id}/tokens    -> {"revoked"}
+//	GET    /v1/tokens[?realm=R&user_id=ID&inactive=true]
+//	GET    /v1/tokens/{id}
+//	DELETE /v1/tokens/{id}
 //
-// Accounts are reported with their number of active sessions. Disabling or
-// deleting an account, or resetting its password, revokes all its sessions.
+// POST .../users accepts "kind": "service" to create a service account,
+// which has no password and authenticates only with access tokens.
+//
+// Accounts are reported with their numbers of active sessions and access
+// tokens. Disabling or deleting an account revokes all its sessions and
+// access tokens; resetting its password revokes its sessions.
 //
 // Errors are {"error": {"code", "reason"?, "message"}} with a matching HTTP
 // status. Passwords are accepted in request bodies only and are never logged
@@ -71,6 +80,11 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("GET /v1/sessions", s.withSessions(s.listSessions))
 	s.mux.HandleFunc("GET /v1/sessions/{id}", s.withSessions(s.getSession))
 	s.mux.HandleFunc("DELETE /v1/sessions/{id}", s.withSessions(s.revokeSession))
+	s.mux.HandleFunc("POST /v1/realms/{realm}/users/{id}/tokens", s.withSessions(s.withRealm(s.createToken)))
+	s.mux.HandleFunc("DELETE /v1/realms/{realm}/users/{id}/tokens", s.withSessions(s.withRealm(s.revokeUserTokens)))
+	s.mux.HandleFunc("GET /v1/tokens", s.withSessions(s.listTokens))
+	s.mux.HandleFunc("GET /v1/tokens/{id}", s.withSessions(s.getToken))
+	s.mux.HandleFunc("DELETE /v1/tokens/{id}", s.withSessions(s.revokeToken))
 	return s
 }
 
@@ -99,6 +113,9 @@ type RealmInfo struct {
 type CreateUserRequest struct {
 	Username string  `json:"username"`
 	Password *string `json:"password,omitempty"`
+	// Kind is "person" (default) or "service". Service accounts cannot
+	// have a password.
+	Kind string `json:"kind,omitempty"`
 }
 
 // PatchUserRequest is the body of PATCH /v1/realms/{realm}/users/{id}.
@@ -214,8 +231,24 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request, rl *realm.Re
 	if !decode(w, r, &req) {
 		return
 	}
-	u, err := rl.CreateUser(r.Context(), req.Username, req.Password)
-	s.audit(r, "user.create", rl, u.ID, err)
+	var (
+		u   realm.User
+		err error
+	)
+	switch realm.Kind(req.Kind) {
+	case "", realm.KindPerson:
+		u, err = rl.CreateUser(r.Context(), req.Username, req.Password)
+	case realm.KindService:
+		if req.Password != nil {
+			err = realm.ErrServiceAccount
+			break
+		}
+		u, err = rl.CreateServiceAccount(r.Context(), req.Username)
+	default:
+		writeError(w, http.StatusUnprocessableEntity, "invalid_kind", "", `kind must be "person" or "service"`)
+		return
+	}
+	s.audit(r, "user.create", rl, u.ID, err, "kind", u.Kind)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -252,9 +285,9 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, rl *realm.Rea
 	}
 	var extra []any
 	if err == nil && u.Status == realm.StatusDisabled {
-		var n int
-		n, err = s.revokeUser(r.Context(), rl, id, session.ReasonUserDisabled)
-		extra = []any{"sessions_revoked", n}
+		var n, t int
+		n, t, err = s.revokeEverything(r.Context(), rl, id, session.ReasonUserDisabled)
+		extra = []any{"sessions_revoked", n, "tokens_revoked", t}
 	}
 	s.audit(r, op, rl, id, err, extra...)
 	if err != nil {
@@ -286,11 +319,11 @@ func (s *Server) setPassword(w http.ResponseWriter, r *http.Request, rl *realm.R
 func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, rl *realm.Realm) {
 	id := r.PathValue("id")
 	err := rl.Delete(r.Context(), id)
-	n := 0
+	n, t := 0, 0
 	if err == nil {
-		n, err = s.revokeUser(r.Context(), rl, id, session.ReasonUserDeleted)
+		n, t, err = s.revokeEverything(r.Context(), rl, id, session.ReasonUserDeleted)
 	}
-	s.audit(r, "user.delete", rl, id, err, "sessions_revoked", n)
+	s.audit(r, "user.delete", rl, id, err, "sessions_revoked", n, "tokens_revoked", t)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -327,11 +360,18 @@ func errorCode(err error) string {
 func classify(err error) (code, reason, message string, status int) {
 	var ue *realm.UsernameError
 	var pe *password.PolicyError
+	var te *session.TokenError
 	switch {
 	case errors.Is(err, realm.ErrNotFound):
 		return "user_not_found", "", "no such user", http.StatusNotFound
 	case errors.Is(err, session.ErrNoSession):
 		return "session_not_found", "", "no such session", http.StatusNotFound
+	case errors.Is(err, session.ErrNoToken):
+		return "token_not_found", "", "no such access token", http.StatusNotFound
+	case errors.Is(err, realm.ErrServiceAccount):
+		return "service_account", "", "service accounts have no password", http.StatusUnprocessableEntity
+	case errors.As(err, &te):
+		return "invalid_token_request", te.Reason, te.Message, http.StatusUnprocessableEntity
 	case errors.Is(err, realm.ErrUsernameTaken):
 		return "username_taken", "", "username already in use", http.StatusConflict
 	case errors.As(err, &ue):

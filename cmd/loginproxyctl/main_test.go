@@ -46,7 +46,7 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	sm, _, err := session.Open(context.Background(), filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{
-		"web": {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour},
+		"web": {Realm: "internal", Idle: time.Hour, Absolute: 24 * time.Hour, TokenApps: []string{"api"}},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -291,5 +291,57 @@ func TestSessionCommands(t *testing.T) {
 	}
 	if r := h.call("", false, nil, "session", "list", "--all", "--json"); !strings.Contains(r.stdout, `"revoke_reason": "admin"`) {
 		t.Errorf("list --all: %s", r.stdout)
+	}
+}
+
+func TestServiceAccountAndTokenCommands(t *testing.T) {
+	h := newHarness(t)
+	r := h.call("", false, nil, "user", "create", "--realm", "internal", "--service", "backup-agent")
+	if r.code != 0 || !strings.Contains(r.stdout, "created service account backup-agent") {
+		t.Fatalf("create service: %+v", r)
+	}
+	if r := h.call("", false, nil, "user", "create", "--realm", "internal", "--service", "--no-password", "x"); r.code != 2 {
+		t.Errorf("--service with --no-password: %+v", r)
+	}
+	if r := h.call("pw-pw-pw-pw\n", false, nil, "user", "passwd", "--realm", "internal", "--password-stdin", "backup-agent"); r.code != 1 || !strings.Contains(r.stderr, "service accounts have no password") {
+		t.Errorf("passwd on service: %+v", r)
+	}
+
+	r = h.call("", false, nil, "token", "create", "--realm", "internal", "--scope", "web", "--name", "nightly", "--expires", "30d", "--app", "api", "backup-agent")
+	secret := strings.TrimSpace(r.stdout)
+	if r.code != 0 || !strings.HasPrefix(secret, "lpt1_") || strings.Count(r.stdout, "\n") != 1 || !strings.Contains(r.stderr, "cannot be shown again") {
+		t.Fatalf("token create: %+v", r)
+	}
+	if _, err := h.sessions.ValidateToken(context.Background(), secret); err != nil {
+		t.Errorf("issued secret does not validate: %v", err)
+	}
+	if r := h.call("", false, nil, "token", "create", "--realm", "internal", "--scope", "web", "--expires", "soon", "backup-agent"); r.code != 1 || !strings.Contains(r.stderr, "expires_in") {
+		t.Errorf("bad expiry: %+v", r)
+	}
+	if r := h.call("", false, nil, "token", "create", "--realm", "internal", "backup-agent"); r.code != 1 || !strings.Contains(r.stderr, "--scope is required") {
+		t.Errorf("missing scope: %+v", r)
+	}
+
+	r = h.call("", false, nil, "token", "list", "--realm", "internal", "backup-agent")
+	if r.code != 0 || !strings.Contains(r.stdout, "nightly") || !strings.Contains(r.stdout, "1 access tokens") || strings.Contains(r.stdout, secret[5:]) {
+		t.Fatalf("token list: %+v", r)
+	}
+	id := strings.Fields(strings.Split(r.stdout, "\n")[1])[0]
+	if r := h.call("", false, nil, "token", "show", id); r.code != 0 || !strings.Contains(r.stdout, "applications:  api") {
+		t.Errorf("token show: %+v", r)
+	}
+	if r := h.call("", false, nil, "user", "list", "--realm", "internal"); !strings.Contains(r.stdout, "service") {
+		t.Errorf("user list: %s", r.stdout)
+	}
+	if r := h.call("", false, nil, "token", "revoke", id); r.code != 0 {
+		t.Errorf("revoke: %+v", r)
+	}
+	if r := h.call("", false, nil, "token", "show", id, "--json"); !strings.Contains(r.stdout, `"revoke_reason": "admin"`) {
+		t.Errorf("after revoke: %s", r.stdout)
+	}
+	h.call("", false, nil, "token", "create", "--realm", "internal", "--scope", "web", "--expires", "never", "backup-agent")
+	r = h.call("", false, nil, "token", "revoke-all", "--realm", "internal", "backup-agent")
+	if r.code != 0 || !strings.Contains(r.stdout, "revoked 1 access tokens") {
+		t.Errorf("revoke-all: %+v", r)
 	}
 }

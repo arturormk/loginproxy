@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"loginproxy/internal/password"
+	"loginproxy/internal/sqlitedb"
 )
 
 var ctx = context.Background()
@@ -405,5 +406,52 @@ func TestVerifyPassword(t *testing.T) {
 	r.SetStatus(ctx, u.ID, StatusDisabled)
 	if _, err := r.VerifyPassword(ctx, u.ID, "example-password"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Errorf("disabled: %v", err)
+	}
+}
+
+func TestServiceAccounts(t *testing.T) {
+	r := newRealm(t)
+	svc, err := r.CreateServiceAccount(ctx, "backup-agent")
+	if err != nil || svc.Kind != KindService || svc.HasPassword {
+		t.Fatalf("CreateServiceAccount = %+v, %v", svc, err)
+	}
+	if u, _ := r.CreateUser(ctx, "arturo", ptr("example-password")); u.Kind != KindPerson {
+		t.Errorf("person kind = %q", u.Kind)
+	}
+	if _, err := r.SetPassword(ctx, svc.ID, "example-password"); !errors.Is(err, ErrServiceAccount) {
+		t.Errorf("SetPassword on service account: %v", err)
+	}
+	var ae *AuthError
+	if _, err := r.Authenticate(ctx, "backup-agent", "anything-at-all"); !errors.As(err, &ae) || ae.Reason != "service_account" {
+		t.Errorf("Authenticate service account: %v", err)
+	}
+	if got, _ := r.User(ctx, svc.ID); got.Kind != KindService {
+		t.Errorf("stored kind = %q", got.Kind)
+	}
+}
+
+func TestMigrationFromVersion1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.sqlite")
+	v1 := realmSpec
+	v1.Migrations = migrations[:1]
+	db, _, err := sqlitedb.Open(ctx, path, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO realm_meta (key, value) VALUES ('realm', 'internal');
+		INSERT INTO users (id, username, username_key, status, created_at, updated_at)
+		VALUES ('7c1f6f1e-8a43-4a51-9d6c-0d7a3f0c2b11', 'old', 'old', 'active', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	st, _, err := OpenStore(ctx, "internal", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rec, err := st.byID(ctx, "7c1f6f1e-8a43-4a51-9d6c-0d7a3f0c2b11")
+	if err != nil || rec.Kind != KindPerson {
+		t.Errorf("migrated account = %+v, %v", rec, err)
 	}
 }

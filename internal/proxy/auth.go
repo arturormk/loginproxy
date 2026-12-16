@@ -15,6 +15,7 @@ import (
 	"loginproxy/internal/authreq"
 	"loginproxy/internal/config"
 	"loginproxy/internal/password"
+	"loginproxy/internal/protocol"
 	"loginproxy/internal/realm"
 	"loginproxy/internal/session"
 )
@@ -37,10 +38,11 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 	switch len(tokens) {
 	case 0:
 	case 1:
-		s, err := p.resolve(r.Context(), a, tokens[0])
+		s, kind, err := p.resolve(r.Context(), a, tokens[0])
 		switch {
 		case err == nil:
 			sess = &s
+			fi.userKind = string(kind)
 		case errors.Is(err, session.ErrNoSession):
 			// Unknown, expired or revoked: anonymous, and tell the browser
 			// to forget the cookie.
@@ -61,7 +63,7 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 		return p.operation(w, r, a, fi, sess, op)
 	}
 	if sess != nil {
-		fi.userID, fi.sessionID = sess.UserID, sess.ID
+		fi.userID, fi.sessionID, fi.credential = sess.UserID, sess.ID, protocol.CredentialSession
 		return true
 	}
 	if a.mode == config.AuthRequired && !a.isPublic(r.URL.Path) {
@@ -73,32 +75,102 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 
 // resolve validates a session token and confirms that its account still
 // exists and is active.
-func (p *Proxy) resolve(ctx context.Context, a *app, token string) (session.Session, error) {
+func (p *Proxy) resolve(ctx context.Context, a *app, token string) (session.Session, realm.Kind, error) {
 	if p.sessions == nil || a.realm == nil {
-		return session.Session{}, errors.New("authentication is not configured")
+		return session.Session{}, "", errors.New("authentication is not configured")
 	}
 	s, err := p.sessions.Validate(ctx, a.scope, token)
 	if err != nil {
-		return session.Session{}, err
+		return session.Session{}, "", err
 	}
-	u, err := a.realm.User(ctx, s.UserID)
-	reason := ""
-	switch {
-	case errors.Is(err, realm.ErrNotFound):
-		reason = session.ReasonUserDeleted
-	case err != nil:
-		return session.Session{}, err
-	case u.Status != realm.StatusActive:
-		reason = session.ReasonUserDisabled
-	default:
-		return s, nil
+	kind, reason, err := p.accountState(ctx, a, s.UserID)
+	if err != nil {
+		return session.Session{}, "", err
+	}
+	if reason == "" {
+		return s, kind, nil
 	}
 	// Normally the administrative change already revoked the session;
 	// this is the safety net.
 	if err := p.sessions.Revoke(ctx, s.ID, reason); err != nil && !errors.Is(err, session.ErrNoSession) {
 		p.log.Error("could not revoke session of unavailable account", "session_id", s.ID, "err", err)
 	}
-	return session.Session{}, session.ErrNoSession
+	return session.Session{}, "", session.ErrNoSession
+}
+
+// accountState looks up the account behind a credential. A non-empty
+// revocation reason means the account may no longer authenticate.
+func (p *Proxy) accountState(ctx context.Context, a *app, userID string) (kind realm.Kind, revokeReason string, err error) {
+	u, err := a.realm.User(ctx, userID)
+	switch {
+	case errors.Is(err, realm.ErrNotFound):
+		return "", session.ReasonUserDeleted, nil
+	case err != nil:
+		return "", "", err
+	case u.Status != realm.StatusActive:
+		return u.Kind, session.ReasonUserDisabled, nil
+	}
+	return u.Kind, "", nil
+}
+
+// bearerError answers a request whose access token was not accepted
+// (RFC 6750 §3). Programmatic clients get an explicit failure rather than
+// being served as anonymous.
+func bearerError(w http.ResponseWriter, status int, code, desc string) {
+	w.Header().Set("WWW-Authenticate", `Bearer error="`+code+`", error_description="`+desc+`"`)
+	httpErrorMsg(w, status, desc)
+}
+
+// authenticateToken authenticates a request that carries a LoginProxy
+// access token. It returns false when it has already written the response.
+func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, secret string) bool {
+	ctx := r.Context()
+	if a.mode == config.AuthNone || !a.accessTokens {
+		p.log.Warn("access token sent to an application that does not accept access tokens", "app", a.name, "client", fi.client)
+		bearerError(w, http.StatusUnauthorized, "invalid_token", "this application does not accept access tokens")
+		return false
+	}
+	if _, isEndpoint := a.endpoints[r.Method+" "+r.URL.Path]; isEndpoint {
+		httpErrorMsg(w, http.StatusBadRequest, "authentication endpoints do not accept access tokens")
+		return false
+	}
+	if p.sessions == nil || a.realm == nil {
+		p.log.Error("access token authentication without sessions or realm", "app", a.name)
+		httpError(w, http.StatusServiceUnavailable)
+		return false
+	}
+	t, err := p.sessions.ValidateToken(ctx, secret)
+	switch {
+	case errors.Is(err, session.ErrNoToken):
+		p.log.Warn("invalid access token", "app", a.name, "client", fi.client)
+		bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
+		return false
+	case err != nil:
+		p.log.Error("access token validation failed", "app", a.name, "err", err)
+		httpError(w, http.StatusServiceUnavailable)
+		return false
+	}
+	if t.Scope != a.scope || !t.Allows(a.name) {
+		p.log.Warn("access token used outside its scope", "app", a.name, "token_id", t.ID, "client", fi.client)
+		bearerError(w, http.StatusForbidden, "insufficient_scope", "the access token is not valid for this application")
+		return false
+	}
+	kind, reason, err := p.accountState(ctx, a, t.UserID)
+	if err != nil {
+		p.log.Error("account lookup failed", "app", a.name, "err", err)
+		httpError(w, http.StatusServiceUnavailable)
+		return false
+	}
+	if reason != "" {
+		if err := p.sessions.RevokeToken(ctx, t.ID, reason); err != nil && !errors.Is(err, session.ErrNoToken) {
+			p.log.Error("could not revoke access token of unavailable account", "token_id", t.ID, "err", err)
+		}
+		bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
+		return false
+	}
+	fi.userID, fi.sessionID = t.UserID, t.ID
+	fi.credential, fi.userKind = protocol.CredentialAccessToken, string(kind)
+	return true
 }
 
 // isPublic reports whether a path is reachable without a session in
@@ -142,6 +214,9 @@ func (p *Proxy) unauthenticated(w http.ResponseWriter, r *http.Request, a *app, 
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusFound)
 		return
+	}
+	if a.accessTokens {
+		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	httpErrorMsg(w, http.StatusUnauthorized, "authentication required")
 }
@@ -296,6 +371,7 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	fi.setCookie = sessionCookie(a.cookieName, token, a.cookieSecure, persist, p.now())
 	fi.clearCookie = nil
 	fi.userID, fi.sessionID = ns.UserID, ns.ID
+	fi.credential, fi.userKind = protocol.CredentialSession, string(u.Kind)
 	fi.result = resultSuccess
 	p.log.Info("login succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
 		"session_id", ns.ID, "remember", ns.Remember, "client", fi.client)
@@ -354,7 +430,7 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 		fi.result, fi.reason = resultFailure, reasonUnauthenticated
 		return true
 	}
-	fi.userID, fi.sessionID = sess.UserID, sess.ID
+	fi.userID, fi.sessionID, fi.credential = sess.UserID, sess.ID, protocol.CredentialSession
 
 	ipKey := p.ipKey(fi)
 	acctKey := "password:" + sess.Realm + ":" + sess.UserID

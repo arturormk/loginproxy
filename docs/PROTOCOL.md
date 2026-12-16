@@ -3,9 +3,10 @@
 This is the contract between LoginProxy and the applications behind it. It
 covers what an application receives and what it must do. The reasons
 behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
-[ADR 0009](adr/0009-authentication-operations.md).
+[ADR 0009](adr/0009-authentication-operations.md) and
+[ADR 0010](adr/0010-access-tokens-and-service-accounts.md).
 
-Status: Milestone 3. Header names are provisional until version 1.0.
+Status: Milestone 4. Header names are provisional until version 1.0.
 
 ## Trust
 
@@ -17,18 +18,22 @@ Status: Milestone 3. Header names are provisional until version 1.0.
   case is ignored. LoginProxy removes such headers from client requests and
   sets only the ones described here. It also removes them from application
   responses, so applications cannot emit them either.
-- Applications never receive LoginProxy's session cookies. Any
-  `Set-Cookie` they send for such a cookie is dropped.
+- Applications never receive LoginProxy's session cookies or access
+  tokens. Any `Set-Cookie` they send for such a cookie is dropped.
 
 ## Headers on every request
 
 | Header | Meaning |
 |---|---|
 | `X-Auth-User-Id` | UUID of the authenticated user; absent for anonymous requests |
-| `X-Auth-Session-Id` | UUID of the session; stable for the session's lifetime, including token rotations |
+| `X-Auth-Session-Id` | UUID of the session, or of the access token; stable for its lifetime, including token rotations |
+| `X-Auth-Credential` | `session` (browser cookie) or `access_token` (bearer token) |
+| `X-Auth-User-Kind` | `person` or `service` (a service account, which only uses access tokens) |
 | `X-Forwarded-For` | the client address, as one entry |
 | `X-Forwarded-Proto` | `http` or `https`, as seen by the ingress |
 | `X-Forwarded-Host` | the original `Host` (also kept in `Host`) |
+
+The four identity headers are present together or not at all.
 
 The user UUID is stable for the lifetime of the account, including renames.
 It is never reused. Use it as the key for anything the application stores
@@ -37,6 +42,31 @@ per user.
 Each session is unique to one realm and one scope. The same browser may
 hold sessions in several scopes. Applications in one scope share sessions,
 which is how single sign-on works.
+
+## Access tokens
+
+Programmatic clients such as scripts, command-line tools, AI agents and
+service accounts authenticate with `Authorization: Bearer lpt1_…`. This
+works only in applications configured with `access_tokens: true`.
+
+- Administrators issue tokens with `loginproxyctl token create`. Each
+  token belongs to one account and one session scope, and may be limited
+  to some of the scope's applications.
+- The application sees the same identity headers as for a browser, with
+  `X-Auth-Credential: access_token`. The token's own UUID serves as the
+  session ID.
+- LoginProxy removes its tokens from `Authorization` before forwarding.
+  Other `Authorization` values, such as an application's own bearer tokens
+  or Basic credentials, pass through unchanged.
+- If a request carries both a token and a session cookie, the token
+  decides the identity.
+- A presented token that is not accepted is answered by LoginProxy:
+
+  | Status | When |
+  |---|---|
+  | `401` + `WWW-Authenticate: Bearer error="invalid_token"` | the token is invalid, expired or revoked, or the application does not accept tokens |
+  | `403` + `error="insufficient_scope"` | the token belongs to another scope or application |
+  | `400` | the request also carries another `Authorization` value, or it is sent to an authentication endpoint |
 
 ## Authentication policy
 
@@ -146,6 +176,7 @@ application:
 | Status | When |
 |---|---|
 | 400 / 413 / 415 | malformed authentication request |
+| 401 / 403 + `WWW-Authenticate: Bearer …` | access token not accepted (see above) |
 | 401 / 302 | anonymous request in `required` mode |
 | 403 | cross-origin request to an authentication endpoint (`Sec-Fetch-Site` or `Origin`, unless listed in `trusted_origins`) |
 | 429 + `Retry-After` | too many failed attempts from the client address or for the account |
