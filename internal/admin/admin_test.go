@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"loginproxy/internal/config"
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
 	"loginproxy/internal/session"
@@ -84,7 +85,14 @@ func start(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sm.Close() })
-	srv := &http.Server{Handler: NewServer(mgr, sm, logger), ConnContext: unixsock.ConnContext}
+	apps := map[string]*config.Application{
+		"forum": {RealmName: "community", SessionScope: "forum", Authentication: config.AuthOptional,
+			Endpoints:    config.Endpoints{Register: "POST /register"},
+			Capabilities: []string{config.CapInvitationCreate, config.CapInvitationList}},
+		"api":   {RealmName: "internal", SessionScope: "web", Authentication: config.AuthOptional, AccessTokens: true},
+		"plain": {Authentication: config.AuthNone},
+	}
+	srv := &http.Server{Handler: NewServer(mgr, sm, logger).SetApplications(apps), ConnContext: unixsock.ConnContext}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	return &fixture{client: NewClient(socket), sessions: sm, socket: socket, logs: logs}

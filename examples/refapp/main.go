@@ -16,6 +16,8 @@
 //	POST /logout      LoginProxy logout endpoint
 //	POST /logout-all  LoginProxy "log out everywhere" endpoint
 //	GET  /account     password change form; POST /password renders the result
+//	GET  /register    registration form; POST /register renders the result
+//	GET  /profile     the application's own profile, created on first sight
 //
 // Configure the POST endpoints as the application's LoginProxy endpoints
 // (see loginproxy.example.yaml).
@@ -66,6 +68,8 @@ func main() {
 	mux.HandleFunc("POST /logout-all", app.logoutAll)
 	mux.HandleFunc("GET /account", app.account)
 	mux.HandleFunc("POST /password", app.password)
+	mux.HandleFunc("/register", app.register)
+	mux.HandleFunc("GET /profile", app.profile)
 
 	ln, err := listenOn(*listen)
 	if err != nil {
@@ -96,7 +100,10 @@ func logRequests(h http.Handler) http.Handler {
 	})
 }
 
-type app struct{ name string }
+type app struct {
+	name     string
+	profiles profiles
+}
 
 type identity struct {
 	App            string `json:"app"`

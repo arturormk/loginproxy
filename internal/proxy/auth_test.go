@@ -63,7 +63,7 @@ func (s *syncBuf) String() string {
 
 const authConfig = `
 server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
-realms: {internal: {database: %[1]s/internal.sqlite, password: {min_length: 8}}}
+realms: {internal: {database: %[1]s/internal.sqlite, password: {min_length: 8}, registration: invitation}}
 sessions: {database: %[1]s/sessions.sqlite}
 session_scopes:
   web: {realm: internal, remember_me: 30d}
@@ -78,7 +78,8 @@ applications:
       logout: "POST /logout"
       logout_all: "POST /logout-all"
       password: "POST /password"
-  sso: {session_scope: web}
+      register: "POST /register"
+  sso: {session_scope: web, endpoints: {register: "POST /signup"}}
   isolated: {session_scope: other, endpoints: {login: "POST /login"}}
   locked:
     session_scope: web

@@ -21,6 +21,15 @@
 //	GET    /v1/tokens[?realm=R&user_id=ID&inactive=true]
 //	GET    /v1/tokens/{id}
 //	DELETE /v1/tokens/{id}
+//	POST   /v1/realms/{realm}/invitations          {"name"?, "application"?, "expires_in"?, "max_uses"?} -> {"invitation", "token"}
+//	GET    /v1/realms/{realm}/invitations[?application=A&created_by=APP&inactive=true]
+//	GET    /v1/realms/{realm}/invitations/{id}
+//	DELETE /v1/realms/{realm}/invitations/{id}     -> the revoked invitation
+//	GET    /v1/applications
+//	POST   /v1/applications/{app}/keys             {"name"?} -> {"key", "secret"}
+//	GET    /v1/application-keys[?application=A&inactive=true]
+//	GET    /v1/application-keys/{id}
+//	DELETE /v1/application-keys/{id}
 //
 // POST .../users accepts "kind": "service" to create a service account,
 // which has no password and authenticates only with access tokens.
@@ -35,13 +44,12 @@
 package admin
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
+
+	"loginproxy/internal/config"
+	"loginproxy/internal/jsonapi"
 
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
@@ -51,14 +59,22 @@ import (
 )
 
 // maxBody bounds request bodies; administrative requests are tiny.
-const maxBody = 64 << 10
+const maxBody = jsonapi.MaxBody
 
 // Server serves the administrative API.
 type Server struct {
 	realms   *realm.Manager
 	sessions *session.Manager
+	apps     map[string]*config.Application
 	log      *slog.Logger
 	mux      *http.ServeMux
+}
+
+// SetApplications tells the server which applications are configured, for
+// invitations restricted to an application and for application keys.
+func (s *Server) SetApplications(apps map[string]*config.Application) *Server {
+	s.apps = apps
+	return s
 }
 
 // NewServer returns the administrative API handler. sessions may be nil
@@ -85,6 +101,15 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("GET /v1/tokens", s.withSessions(s.listTokens))
 	s.mux.HandleFunc("GET /v1/tokens/{id}", s.withSessions(s.getToken))
 	s.mux.HandleFunc("DELETE /v1/tokens/{id}", s.withSessions(s.revokeToken))
+	s.mux.HandleFunc("POST /v1/realms/{realm}/invitations", s.withRealm(s.createInvitation))
+	s.mux.HandleFunc("GET /v1/realms/{realm}/invitations", s.withRealm(s.listInvitations))
+	s.mux.HandleFunc("GET /v1/realms/{realm}/invitations/{id}", s.withRealm(s.getInvitation))
+	s.mux.HandleFunc("DELETE /v1/realms/{realm}/invitations/{id}", s.withRealm(s.revokeInvitation))
+	s.mux.HandleFunc("GET /v1/applications", s.listApplications)
+	s.mux.HandleFunc("POST /v1/applications/{app}/keys", s.withSessions(s.createAppKey))
+	s.mux.HandleFunc("GET /v1/application-keys", s.withSessions(s.listAppKeys))
+	s.mux.HandleFunc("GET /v1/application-keys/{id}", s.withSessions(s.getAppKey))
+	s.mux.HandleFunc("DELETE /v1/application-keys/{id}", s.withSessions(s.revokeAppKey))
 	return s
 }
 
@@ -131,13 +156,7 @@ type PasswordRequest struct {
 }
 
 // ErrorBody is the error response envelope.
-type ErrorBody struct {
-	Error struct {
-		Code    string `json:"code"`
-		Reason  string `json:"reason,omitempty"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
+type ErrorBody = jsonapi.ErrorBody
 
 type usersResponse struct {
 	Users []User `json:"users"`
@@ -334,11 +353,16 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, rl *realm.Re
 // audit logs an administrative mutation with the identity of the local
 // process that requested it. Usernames and passwords are never logged.
 func (s *Server) audit(r *http.Request, op string, rl *realm.Realm, userID string, err error, extra ...any) {
-	attrs := []any{"op", op, "realm", rl.Name()}
+	attrs := []any{"realm", rl.Name()}
 	if userID != "" {
 		attrs = append(attrs, "user_id", userID)
 	}
-	attrs = append(attrs, extra...)
+	s.auditOp(r, op, err, append(attrs, extra...)...)
+}
+
+// auditOp logs an administrative mutation that may not concern a realm.
+func (s *Server) auditOp(r *http.Request, op string, err error, extra ...any) {
+	attrs := append([]any{"op", op}, extra...)
 	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
 		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
 	}
@@ -361,6 +385,7 @@ func classify(err error) (code, reason, message string, status int) {
 	var ue *realm.UsernameError
 	var pe *password.PolicyError
 	var te *session.TokenError
+	var ire *realm.InvitationRequestError
 	switch {
 	case errors.Is(err, realm.ErrNotFound):
 		return "user_not_found", "", "no such user", http.StatusNotFound
@@ -372,6 +397,12 @@ func classify(err error) (code, reason, message string, status int) {
 		return "service_account", "", "service accounts have no password", http.StatusUnprocessableEntity
 	case errors.As(err, &te):
 		return "invalid_token_request", te.Reason, te.Message, http.StatusUnprocessableEntity
+	case errors.Is(err, realm.ErrInvitationNotFound):
+		return "invitation_not_found", "", "no such invitation", http.StatusNotFound
+	case errors.As(err, &ire):
+		return "invalid_invitation_request", ire.Reason, ire.Message, http.StatusUnprocessableEntity
+	case errors.Is(err, session.ErrNoAppKey):
+		return "application_key_not_found", "", "no such application key", http.StatusNotFound
 	case errors.Is(err, realm.ErrUsernameTaken):
 		return "username_taken", "", "username already in use", http.StatusConflict
 	case errors.As(err, &ue):
@@ -390,60 +421,10 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	writeError(w, status, code, reason, message)
 }
 
-// decode reads a single JSON object strictly: correct media type, bounded
-// size, no unknown fields, nothing after the object.
-func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mt != "application/json" {
-		writeError(w, http.StatusUnsupportedMediaType, "invalid_request", "", "Content-Type must be application/json")
-		return false
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request", "", "request body too large")
-		} else {
-			writeError(w, http.StatusBadRequest, "invalid_request", "", "malformed JSON: "+jsonProblem(err))
-		}
-		return false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		writeError(w, http.StatusBadRequest, "invalid_request", "", "unexpected data after JSON object")
-		return false
-	}
-	return true
-}
+func decode(w http.ResponseWriter, r *http.Request, v any) bool { return jsonapi.Decode(w, r, v) }
 
-// jsonProblem describes a decoding error without echoing request content,
-// which may contain a password.
-func jsonProblem(err error) string {
-	var se *json.SyntaxError
-	var te *json.UnmarshalTypeError
-	switch {
-	case errors.As(err, &se):
-		return fmt.Sprintf("syntax error at offset %d", se.Offset)
-	case errors.As(err, &te):
-		return fmt.Sprintf("field %q has the wrong type", te.Field)
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return "unexpected end of input"
-	}
-	// DisallowUnknownFields reports `json: unknown field "name"`; the field
-	// name comes from the request but is not a secret value.
-	return err.Error()
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(v)
-}
+func writeJSON(w http.ResponseWriter, status int, v any) { jsonapi.WriteJSON(w, status, v) }
 
 func writeError(w http.ResponseWriter, status int, code, reason, message string) {
-	var body ErrorBody
-	body.Error.Code, body.Error.Reason, body.Error.Message = code, reason, message
-	writeJSON(w, status, body)
+	jsonapi.WriteError(w, status, code, reason, message)
 }

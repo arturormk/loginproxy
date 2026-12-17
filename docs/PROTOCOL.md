@@ -3,10 +3,12 @@
 This is the contract between LoginProxy and the applications behind it. It
 covers what an application receives and what it must do. The reasons
 behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
-[ADR 0009](adr/0009-authentication-operations.md) and
-[ADR 0010](adr/0010-access-tokens-and-service-accounts.md).
+[ADR 0009](adr/0009-authentication-operations.md),
+[ADR 0010](adr/0010-access-tokens-and-service-accounts.md),
+[ADR 0011](adr/0011-registration-and-invitations.md) and
+[ADR 0012](adr/0012-application-api.md).
 
-Status: Milestone 4. Header names are provisional until version 1.0.
+Status: Milestone 5. Header names are provisional until version 1.0.
 
 ## Trust
 
@@ -90,7 +92,7 @@ Each application has one policy:
 
 ## Authentication endpoints
 
-An application can offer up to four endpoints, which the operator
+An application can offer up to five endpoints, which the operator
 configures as `"POST /path"`. LoginProxy carries out the operation **before**
 forwarding the request. The application only renders the result. By the
 time the application sees the request, the session and the cookie have
@@ -101,11 +103,12 @@ The forwarded request carries:
 
 | Header | Values |
 |---|---|
-| `X-Auth-Operation` | `login`, `logout`, `logout_all`, `password` |
+| `X-Auth-Operation` | `login`, `logout`, `logout_all`, `password`, `register` |
 | `X-Auth-Result` | `success` or `failure` |
-| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy` |
-| `X-Auth-Result-Detail` | for `password_policy`: `too_short`, `too_long`, `blank`, `same_as_username`, `invalid_characters`, `invalid_encoding` |
+| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy`, `invalid_invitation`, `username_unavailable`, `invalid_username` |
+| `X-Auth-Result-Detail` | for `password_policy`: `too_short`, `too_long`, `blank`, `same_as_username`, `invalid_characters`, `invalid_encoding`; for `invalid_username`: `too_short`, `too_long`, `invalid_characters` |
 | `X-Auth-Ended-Session-Id`, `X-Auth-Ended-User-Id` | on logout: the session that ended |
+| `X-Auth-Invitation-Id` | on successful registration: the UUID of the invitation used (never its token) |
 
 A request to an endpoint that lacks `X-Auth-Operation` did not pass through
 LoginProxy's endpoint handling, which means the deployment is
@@ -129,6 +132,7 @@ misconfigured. Refuse it.
 | `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`) |
 | `logout`, `logout_all` | none; the body may be empty |
 | `password` | `current_password`, `new_password` (strings) |
+| `register` | `username`, `password`, `invitation` (strings); `remember` (as for login) |
 
 ### login
 
@@ -168,6 +172,49 @@ scopes.
   session continues; its token was replaced and the new cookie is in the
   response.
 
+### register
+
+Available only in realms configured with `registration: invitation`.
+Invitations come from administrators (`loginproxyctl invitation create`)
+or from applications with the `invitation.create` capability (see
+[Application API](#application-api)).
+
+- **Success:** LoginProxy has created the account, consumed one use of the
+  invitation and started a session, exactly as a login does. The headers
+  carry the new identity and `X-Auth-Invitation-Id`. The body holds the
+  application's own fields, for example a display name: create the
+  profile from them.
+- **Failure:** there are **no identity headers**, and any session the
+  browser already had is left untouched.
+  - `invalid_invitation`: the invitation is missing, unknown, expired,
+    used up, revoked or meant for another application. LoginProxy does not
+    say which. This failure comes before any other check, so a visitor
+    without a valid invitation learns nothing about usernames.
+  - `username_unavailable`: the name is taken. Ask for another.
+  - `invalid_username` or `password_policy`, with the rule in
+    `X-Auth-Result-Detail`.
+
+**Invitation links.** Put the token in the URL fragment, as in
+`https://app.example/register#lpi1_…`, and have the page copy it into
+the form's `invitation` field. Browsers never send fragments to servers,
+so the token stays out of access logs and `Referer` headers. See
+`examples/refapp/auth.go`.
+
+### Onboarding
+
+Creating an account in LoginProxy and creating a profile in your
+application are separate steps (BLUEPRINT §21), and nothing makes them
+atomic. Therefore:
+
+- Create profiles **idempotently**, keyed by `X-Auth-User-Id`.
+- Treat **any** user UUID you do not recognise, on any request, as a user
+  to onboard. Create a default profile, ask for details, or refuse access:
+  that is the application's decision. It covers two cases:
+  - a profile creation that failed after a successful registration
+  - users who registered through another application in the realm and
+    reach yours through single sign-on
+- Deleting your profile does not delete the LoginProxy account.
+
 ### Refusals made by LoginProxy
 
 These responses come from LoginProxy itself and never reach the
@@ -181,6 +228,47 @@ application:
 | 403 | cross-origin request to an authentication endpoint (`Sec-Fetch-Site` or `Origin`, unless listed in `trusted_origins`) |
 | 429 + `Retry-After` | too many failed attempts from the client address or for the account |
 | 503 | the session or account store is unavailable; never downgraded to anonymous |
+
+## Application API
+
+Applications that need to do more than receive requests, such as inviting
+users, call LoginProxy's application API. It is served on a Unix socket
+(`application_api.socket`) and never through the public proxy.
+
+- Each request carries an application key, `Authorization: Bearer
+  lpk1_…`. An administrator issues it with `loginproxyctl app key create
+  APP`. Keep it secret, like a database password.
+- LoginProxy identifies the application by its key. What it may do comes
+  from `capabilities` in the LoginProxy configuration.
+
+| Request | Capability | Result |
+|---|---|---|
+| `GET /v1/application` | none | `{"application", "realm", "capabilities"}` |
+| `POST /v1/invitations` `{"name"?, "expires_in"?, "max_uses"?}` | `invitation.create` | `201 {"invitation": {…}, "token": "lpi1_…"}` |
+| `GET /v1/invitations[?inactive=true]` | `invitation.list` | `{"invitations": [...]}` |
+| `GET /v1/invitations/{id}` | `invitation.list` | the invitation, with `user_ids` registered so far |
+| `DELETE /v1/invitations/{id}` | `invitation.revoke` | the revoked invitation |
+
+- Invitations created by an application:
+  - are valid only at that application's own registration endpoint
+  - last at most 30 days (default 7) and allow at most 100 registrations
+    (default 1)
+  - are capped at 1,000 usable at once per application
+- An application sees only its own invitations.
+- The token is returned once. Deliver it to the invitee yourself, for
+  example as a link with the token in the fragment. LoginProxy does not
+  send email and never learns who was invited.
+- **Errors:** `{"error": {"code", "reason"?, "message"}}`.
+  - `401`: missing, invalid or revoked key.
+  - `403 capability_required`: the capability is not granted.
+  - `404`: unknown invitation, including another application's.
+  - `422 invalid_invitation_request`: limits exceeded.
+
+```sh
+curl --unix-socket /run/loginproxy/app.sock -H "Authorization: Bearer $KEY" \
+     -H 'Content-Type: application/json' -d '{"expires_in":"7d"}' \
+     http://loginproxy/v1/invitations
+```
 
 ## Caching
 

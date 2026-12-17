@@ -229,7 +229,13 @@ func TestAccountsSectionsReject(t *testing.T) {
 		{"bad realm name", "realms: {R: {database: /x/r.sqlite}}", "invalid realm name"},
 		{"short passwords", "realms: {r: {database: /x/r.sqlite, password: {min_length: 6}}}", "realms.r.password"},
 		{"inverted usernames", "realms: {r: {database: /x/r.sqlite, username: {min_length: 10, max_length: 5}}}", "realms.r.username"},
-		{"unknown realm key", "realms: {r: {database: /x/r.sqlite, registration: {mode: open}}}", "field registration not found"},
+		{"unknown realm key", "realms: {r: {database: /x/r.sqlite, approval_queue: true}}", "field approval_queue not found"},
+		{"open registration", "realms: {r: {database: /x/r.sqlite, registration: open}}", "not supported yet"},
+		{"bad registration", "realms: {r: {database: /x/r.sqlite, registration: anyone}}", "must be admin or invitation"},
+		{"relative app api socket", "application_api: {socket: app.sock}", "application_api.socket"},
+		{"world app api socket", "application_api: {socket: /run/app.sock, socket_mode: \"0666\"}", "other users"},
+		{"app api socket = admin", "administration: {socket: /run/x.sock}\napplication_api: {socket: /run/x.sock}", "same path"},
+		{"app api without sessions", "application_api: {socket: /run/app.sock}", "requires session scopes"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -314,6 +320,9 @@ routes:
 	if cfg.Applications["plain"].Authentication != AuthNone {
 		t.Error("app without scope should have no authentication")
 	}
+	if cfg.Realms["internal"].Registration != RegistrationAdmin || v.RealmName != "internal" {
+		t.Errorf("registration %q, realm name %q", cfg.Realms["internal"].Registration, v.RealmName)
+	}
 	if l := cfg.LoginRateLimit; l.PerIP != 20 || l.PerAccount != 10 || l.MaxLockout.D() != 15*time.Minute {
 		t.Errorf("rate limit defaults %+v", l)
 	}
@@ -345,6 +354,13 @@ func TestSessionsConfigRejects(t *testing.T) {
 		{"protocol-relative redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"//evil.example/\"}}\n", "same host"},
 		{"bad origin", sessionsBase + scope + "applications: {a: {session_scope: s, trusted_origins: [\"https://x.example/path\"]}}\n", "must be an origin"},
 		{"tokens without scope", sessionsBase + "applications: {a: {access_tokens: true}}\n", "require a session_scope"},
+		{"register in admin realm", sessionsBase + scope + "applications: {a: {session_scope: s, endpoints: {register: \"POST /register\"}}}\n", "does not allow registration"},
+		{"capabilities without scope", sessionsBase + "application_api: {socket: /run/app.sock}\napplications: {a: {capabilities: [invitation.list]}}\n", "require a session_scope"},
+		{"capabilities without api", sessionsBase + scope + "applications: {a: {session_scope: s, capabilities: [invitation.list]}}\n", "application_api.socket is not configured"},
+		{"unknown capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [user.delete]}}\n", "unknown capability"},
+		{"planned capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [session.status]}}\n", "not supported yet"},
+		{"duplicate capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [invitation.list, invitation.list]}}\n", "listed twice"},
+		{"create without register", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [invitation.create]}}\n", "requires endpoints.register"},
 		{"bad rate limit", sessionsBase + "login_rate_limit: {lockout: 1h, max_lockout: 1m}\napplications: {a: {}}\n", "lockout"},
 	}
 	for _, c := range cases {
@@ -354,5 +370,30 @@ func TestSessionsConfigRejects(t *testing.T) {
 				t.Fatalf("error %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestRegistrationConfig(t *testing.T) {
+	cfg, err := Parse([]byte(strings.Replace(sessionsBase, "community: {database: /var/lib/lp/community.sqlite}",
+		"community: {database: /var/lib/lp/community.sqlite, registration: invitation}", 1) + `
+application_api: {socket: /run/loginproxy/app.sock}
+session_scopes: {forum: {realm: community}}
+applications:
+  forum:
+    session_scope: forum
+    endpoints: {register: "POST /api/register", login: "POST /api/login"}
+    capabilities: [invitation.create, invitation.list, invitation.revoke]
+routes:
+  forum: {application: forum, upstream: "http://127.0.0.1:1"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := cfg.Applications["forum"]
+	if f.Endpoint["POST /api/register"] != OpRegister || !f.HasCapability(CapInvitationRevoke) || f.RealmName != "community" {
+		t.Errorf("forum %+v", f)
+	}
+	if a := cfg.ApplicationAPI; a.SocketFileMode != 0o660 {
+		t.Errorf("application API %+v", a)
 	}
 }

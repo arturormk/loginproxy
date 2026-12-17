@@ -1,8 +1,7 @@
-# LoginProxy configuration — Milestone 4 schema.
+# LoginProxy configuration — Milestone 5 schema.
 #
-# Decoding is strict: unknown keys are rejected. Registration, session
-# variables and capabilities (BLUEPRINT §30) are added to the schema as the
-# corresponding milestones are implemented.
+# Decoding is strict: unknown keys are rejected. Session variables
+# (BLUEPRINT §30) are added to the schema with Milestone 6.
 #
 # Validate with:  loginproxyctl config check --config loginproxy.example.yaml
 
@@ -34,6 +33,15 @@ administration:
   socket: "/run/loginproxy/admin.sock"
   # socket_mode: "0600"   # default; "0660" grants the service's group access
 
+# Application API: applications granted capabilities (see "forum" below)
+# use it to create and manage their own invitations. Unix socket only;
+# every request needs an application key, issued with
+#   loginproxyctl app key create APP
+# Omit to disable.
+application_api:
+  socket: "/run/loginproxy/app.sock"
+  # socket_mode: "0660"   # default; add application users to the group
+
 # Argon2id parameters for new password hashes, shared by all realms. Existing
 # hashes keep working when these change and are upgraded at the next login.
 # password_hashing:
@@ -54,6 +62,11 @@ realms:
   community:
     database: "/var/lib/loginproxy/realms/community.sqlite"
     password: {min_length: 15}
+    # admin (default): only administrators create accounts.
+    # invitation: registration endpoints accept invitations, created with
+    #   loginproxyctl invitation create --realm community
+    # or by applications holding the invitation.create capability.
+    registration: invitation
 
 # All sessions, of every scope and realm, live in one SQLite database that
 # stores only SHA-256 hashes of session tokens. Required when any session
@@ -122,6 +135,18 @@ applications:
     login_redirect: "/login"              # GET/HEAD go there with ?next=; others get 401
     public_paths: ["/static/", "/health"] # a trailing slash makes a prefix
 
+  # A community application on its own sessions, where people join by
+  # invitation and the application may invite others.
+  forum:
+    session_scope: forum
+    endpoints:
+      login: "POST /login"
+      logout: "POST /logout"
+      register: "POST /register"       # needs a realm with registration: invitation
+    # What the forum may do through the application API. Its invitations
+    # are valid only at its own register endpoint.
+    capabilities: [invitation.create, invitation.list, invitation.revoke]
+
   other: {}                                # no authentication
 
 routes:
@@ -140,6 +165,10 @@ routes:
   intranet:
     application: intranet
     upstream: "http://127.0.0.1:8082"
+
+  forum:
+    application: forum
+    upstream: "http://127.0.0.1:8083"
 
   other:
     application: other

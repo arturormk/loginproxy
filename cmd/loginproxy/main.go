@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"loginproxy/internal/admin"
+	"loginproxy/internal/appapi"
 	"loginproxy/internal/config"
 	"loginproxy/internal/password"
 	"loginproxy/internal/proxy"
@@ -121,7 +122,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		}
 		listeners = append(listeners, aln)
 		servers = append(servers, &http.Server{
-			Handler:           admin.NewServer(realms, sessions, logger),
+			Handler:           admin.NewServer(realms, sessions, logger).SetApplications(cfg.Applications),
 			ConnContext:       unixsock.ConnContext,
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
@@ -131,6 +132,26 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		logger.Info("administrative API listening", "socket", a.Socket)
 	} else {
 		logger.Info("administrative API disabled (no administration.socket configured)")
+	}
+
+	if a := cfg.ApplicationAPI; a.Socket != "" {
+		pln, err := unixsock.Listen(a.Socket, a.SocketFileMode)
+		if err != nil {
+			for _, l := range listeners {
+				l.Close()
+			}
+			return fmt.Errorf("application API socket: %w", err)
+		}
+		listeners = append(listeners, pln)
+		servers = append(servers, &http.Server{
+			Handler:           appapi.NewServer(realms, sessions, cfg.Applications, logger),
+			ConnContext:       unixsock.ConnContext,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			ErrorLog:          errLog,
+		})
+		logger.Info("application API listening", "socket", a.Socket)
 	}
 
 	errc := make(chan error, len(servers))

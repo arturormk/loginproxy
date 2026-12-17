@@ -47,6 +47,34 @@ var migrations = []string{
 	`
 	ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'service'));
 	`,
+	// 3: registration invitations (Milestone 5). They live in the realm
+	// database so that checking an invitation, creating the account and
+	// consuming the invitation are one transaction (BLUEPRINT §22, §29).
+	`
+	CREATE TABLE invitations (
+		id             TEXT PRIMARY KEY,
+		token_hash     BLOB NOT NULL UNIQUE,
+		name           TEXT NOT NULL,
+		application    TEXT,              -- NULL: any registration endpoint of the realm
+		created_by_app TEXT,              -- NULL: created by an administrator
+		created_at     INTEGER NOT NULL,
+		expires_at     INTEGER NOT NULL,
+		max_uses       INTEGER NOT NULL CHECK (max_uses >= 1),
+		uses           INTEGER NOT NULL DEFAULT 0 CHECK (uses >= 0 AND uses <= max_uses),
+		revoked_at     INTEGER,
+		revoke_reason  TEXT
+	) STRICT;
+	CREATE INDEX invitations_creator ON invitations (created_by_app);
+
+	-- Which account each use of an invitation created. Kept after the
+	-- account is deleted, like deleted_users.
+	CREATE TABLE invitation_uses (
+		invitation_id TEXT NOT NULL REFERENCES invitations (id),
+		user_id       TEXT NOT NULL,
+		used_at       INTEGER NOT NULL,
+		PRIMARY KEY (invitation_id, user_id)
+	) STRICT;
+	`,
 }
 
 // Store is the SQLite persistence of one realm.
@@ -160,7 +188,14 @@ func (s *Store) insert(ctx context.Context, r *record, key string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertTx(ctx, tx, r, key); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+// insertTx adds an account inside a transaction, refusing retired UUIDs.
+func insertTx(ctx context.Context, tx *sql.Tx, r *record, key string) error {
 	var n int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM deleted_users WHERE id = ?", r.ID).Scan(&n); err != nil {
 		return err
@@ -168,7 +203,7 @@ func (s *Store) insert(ctx context.Context, r *record, key string) error {
 	if n > 0 {
 		return errIDTaken
 	}
-	_, err = tx.ExecContext(ctx, `
+	_, err := tx.ExecContext(ctx, `
 		INSERT INTO users (id, username, username_key, kind, password_hash, status, created_at, updated_at, password_changed_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.Username, key, r.Kind, nullString(r.passwordHash), r.Status,
@@ -178,10 +213,8 @@ func (s *Store) insert(ctx context.Context, r *record, key string) error {
 		return ErrUsernameTaken
 	case sqlitedb.IsUniqueViolation(err, "users.id"):
 		return errIDTaken
-	case err != nil:
-		return err
 	}
-	return tx.Commit()
+	return err
 }
 
 func timeOrNull(t *time.Time) sql.NullInt64 {

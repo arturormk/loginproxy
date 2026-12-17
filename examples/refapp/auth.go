@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // Authentication pages. LoginProxy performs the operations itself and
@@ -19,6 +20,7 @@ const (
 	headerResultDetail = "X-Auth-Result-Detail"
 	headerEndedSession = "X-Auth-Ended-Session-Id"
 	headerEndedUser    = "X-Auth-Ended-User-Id"
+	headerInvitationID = "X-Auth-Invitation-Id"
 )
 
 var authTmpl = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
@@ -45,6 +47,22 @@ label{display:block;margin:.6rem 0}input[type=text],input[type=password]{width:1
 <button>Change password</button>
 </form>
 <form method="post" action="/logout-all"><button>Sign out everywhere</button></form>
+{{else if eq .Form "register"}}
+<form method="post" action="/register">
+<label>Invitation code <input type="text" name="invitation" id="invitation" autocomplete="off" required></label>
+<label>Username <input type="text" name="username" autocomplete="username" required></label>
+<label>Password <input type="password" name="password" autocomplete="new-password" required></label>
+<label>Display name <input type="text" name="display_name"></label>
+<button>Create account</button>
+</form>
+<script>
+// Invitation links carry the code in the fragment (/register#lpi1_...),
+// which browsers never send to a server, so it stays out of access logs.
+if (location.hash.length > 1) {
+  document.getElementById("invitation").value = decodeURIComponent(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname);
+}
+</script>
 {{end}}
 <p><a href="/">Home</a></p>
 </body></html>
@@ -175,4 +193,85 @@ func (a *app) password(w http.ResponseWriter, r *http.Request) {
 	default:
 		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The current password is incorrect."})
 	}
+}
+
+var registerMessages = map[string]string{
+	"invalid_invitation":   "This invitation code is not valid. It may have expired or already been used.",
+	"username_unavailable": "That username is not available. Please choose another.",
+	"invalid_username":     "Usernames may contain only letters, digits and . _ - @ +, and must start and end with a letter or digit.",
+}
+
+func (a *app) register(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		a.render(w, http.StatusOK, authPage{Title: "Create an account", Form: "register"})
+		return
+	case http.MethodPost:
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	result, ok := operation(w, r, "register")
+	if !ok {
+		return
+	}
+	if result == "success" {
+		// LoginProxy has created the account and signed the user in. The
+		// application now creates its own profile from the fields that
+		// remain in the body. Creation is idempotent: if it fails here,
+		// the next request onboards the user instead (BLUEPRINT §21).
+		uid := r.Header.Get(headerUserID)
+		a.profiles.ensure(uid, r.PostFormValue("display_name"))
+		log.Printf("user %s registered with invitation %s", uid, r.Header.Get(headerInvitationID))
+		http.Redirect(w, r, "/profile", http.StatusSeeOther)
+		return
+	}
+	reason := r.Header.Get(headerResultReason)
+	msg := registerMessages[reason]
+	if reason == "password_policy" {
+		msg = policyMessages[r.Header.Get(headerResultDetail)]
+	}
+	if msg == "" {
+		msg = "The account could not be created."
+	}
+	a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Create an account", Form: "register", Error: msg})
+}
+
+// profiles is the application's own per-user data, keyed by the user UUID
+// LoginProxy supplies. A real application would use its database.
+type profiles struct {
+	mu sync.Mutex
+	m  map[string]string // user ID -> display name
+}
+
+// ensure creates a profile if none exists, and returns the display name.
+// It is safe to call on every request: that is what makes onboarding
+// independent of registration.
+func (p *profiles) ensure(uid, displayName string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[string]string{}
+	}
+	if name, ok := p.m[uid]; ok {
+		return name
+	}
+	if displayName == "" {
+		displayName = "user " + uid[:8]
+	}
+	p.m[uid] = displayName
+	return displayName
+}
+
+func (a *app) profile(w http.ResponseWriter, r *http.Request) {
+	uid := r.Header.Get(headerUserID)
+	if uid == "" {
+		http.Redirect(w, r, "/login?next=%2Fprofile", http.StatusSeeOther)
+		return
+	}
+	// A user who registered elsewhere in the realm, or whose profile
+	// creation failed, is onboarded here on first sight.
+	name := a.profiles.ensure(uid, "")
+	a.render(w, http.StatusOK, authPage{Title: "Profile", Message: "Welcome, " + name + "."})
 }

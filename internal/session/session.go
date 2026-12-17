@@ -7,20 +7,17 @@ package session
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"loginproxy/internal/config"
 	"loginproxy/internal/ids"
+	"loginproxy/internal/secret"
 	"loginproxy/internal/sqlitedb"
 )
 
@@ -65,6 +62,20 @@ var spec = sqlitedb.Spec{
 			revoke_reason TEXT
 		) STRICT;
 		CREATE INDEX access_tokens_user ON access_tokens (realm, user_id);
+		`,
+		// 3: application API keys (Milestone 5).
+		`
+		CREATE TABLE application_keys (
+			id            TEXT PRIMARY KEY,
+			key_hash      BLOB NOT NULL UNIQUE,
+			application   TEXT NOT NULL,
+			name          TEXT NOT NULL,
+			created_at    INTEGER NOT NULL,
+			last_used_at  INTEGER,
+			revoked_at    INTEGER,
+			revoke_reason TEXT
+		) STRICT;
+		CREATE INDEX application_keys_app ON application_keys (application);
 		`,
 	},
 }
@@ -171,32 +182,10 @@ const (
 	tokenLen    = len(tokenPrefix) + 43
 )
 
-func newToken() (string, []byte) { return newSecret(tokenPrefix) }
-
-func newSecret(prefix string) (string, []byte) {
-	var b [32]byte
-	_, _ = rand.Read(b[:])
-	t := prefix + base64.RawURLEncoding.EncodeToString(b[:])
-	h := sha256.Sum256([]byte(t))
-	return t, h[:]
-}
+func newToken() (string, []byte) { return secret.New(tokenPrefix) }
 
 // hashToken validates a session token's shape and returns its hash.
-func hashToken(t string) ([]byte, bool) { return hashSecret(tokenPrefix, t) }
-
-// hashSecret validates a secret's shape and returns its hash. A plain
-// SHA-256 suffices: secrets carry 256 random bits, so there is nothing to
-// brute-force.
-func hashSecret(prefix, t string) ([]byte, bool) {
-	if len(t) != len(prefix)+43 || !strings.HasPrefix(t, prefix) {
-		return nil, false
-	}
-	if _, err := base64.RawURLEncoding.Strict().DecodeString(t[len(prefix):]); err != nil {
-		return nil, false
-	}
-	h := sha256.Sum256([]byte(t))
-	return h[:], true
-}
+func hashToken(t string) ([]byte, bool) { return secret.Hash(tokenPrefix, t) }
 
 // Create starts a new session for a user and returns it with its token.
 // remember is honoured only if the scope permits it.

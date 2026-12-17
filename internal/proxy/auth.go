@@ -28,6 +28,9 @@ const (
 	reasonInvalidCredentials = "invalid_credentials"
 	reasonUnauthenticated    = "unauthenticated"
 	reasonPasswordPolicy     = "password_policy"
+	reasonInvalidInvitation  = "invalid_invitation"
+	reasonUsernameTaken      = "username_unavailable"
+	reasonInvalidUsername    = "invalid_username"
 )
 
 // authenticate resolves the request's session, runs authentication
@@ -247,6 +250,8 @@ func (p *Proxy) operation(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		return p.logoutAll(w, r, a, fi, sess)
 	case config.OpPassword:
 		return p.changePassword(w, r, a, fi, sess)
+	case config.OpRegister:
+		return p.register(w, r, a, fi, sess)
 	}
 	httpError(w, http.StatusInternalServerError)
 	return false
@@ -353,16 +358,27 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	}
 	p.acctLimit.Reset(acctKey)
 
-	// A new session, with a new ID and token, replaces any existing one:
-	// no session fixation, and no silent switch between users.
+	ns, ok := p.startSession(ctx, w, a, fi, config.OpLogin, sess, u, remember)
+	if !ok {
+		return false
+	}
+	p.log.Info("login succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
+		"session_id", ns.ID, "remember", ns.Remember, "client", fi.client)
+	return true
+}
+
+// startSession gives the request a new session for u, replacing any
+// existing one: no session fixation, and no silent switch between users.
+func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, a *app, fi *forwardInfo, op string,
+	sess *session.Session, u realm.User, remember bool) (session.Session, bool) {
 	if sess != nil {
 		if err := p.sessions.Revoke(ctx, sess.ID, session.ReasonRelogin); err != nil && !errors.Is(err, session.ErrNoSession) {
-			return p.unavailable(w, a, config.OpLogin, "revoke previous session", err)
+			return session.Session{}, p.unavailable(w, a, op, "revoke previous session", err)
 		}
 	}
 	ns, token, err := p.sessions.Create(ctx, a.scope, u.ID, remember)
 	if err != nil {
-		return p.unavailable(w, a, config.OpLogin, "create session", err)
+		return session.Session{}, p.unavailable(w, a, op, "create session", err)
 	}
 	var persist time.Time
 	if ns.Remember {
@@ -373,8 +389,88 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	fi.userID, fi.sessionID = ns.UserID, ns.ID
 	fi.credential, fi.userKind = protocol.CredentialSession, string(u.Kind)
 	fi.result = resultSuccess
-	p.log.Info("login succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
-		"session_id", ns.ID, "remember", ns.Remember, "client", fi.client)
+	return ns, true
+}
+
+// register creates an account with an invitation (BLUEPRINT §20) and
+// starts a session for it. The account, the invitation's consumption and
+// the forwarded request's identity all come from LoginProxy; the
+// application receives only its own fields, to create a profile.
+func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
+	ctx := r.Context()
+	ipKey := p.ipKey(fi)
+	if p.throttled(w, a, config.OpRegister, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
+		return false
+	}
+	body, err := authreq.Parse(r, "username", "password", "invitation", "remember")
+	var reg realm.Registration
+	if err == nil {
+		reg.Username, err = body.String("username")
+	}
+	if err == nil {
+		reg.Password, err = body.String("password")
+	}
+	if err == nil {
+		reg.Invitation, err = body.String("invitation")
+	}
+	var remember bool
+	if err == nil {
+		remember, err = body.Bool("remember")
+	}
+	if err != nil {
+		p.badRequest(w, a, config.OpRegister, err)
+		return false
+	}
+	body.Remove("username", "password", "invitation", "remember")
+	replaceBody(r, body)
+	reg.Application = a.name
+
+	u, inv, err := a.realm.Register(ctx, reg)
+	var (
+		ie *realm.InvitationError
+		ue *realm.UsernameError
+		pe *password.PolicyError
+	)
+	switch {
+	case errors.As(err, &ie):
+		lock := p.ipLimit.Fail(ipKey)
+		attrs := []any{"app", a.name, "realm", a.realm.Name(), "reason", ie.Reason, "client", fi.client}
+		if ie.InvitationID != "" {
+			attrs = append(attrs, "invitation_id", ie.InvitationID)
+		}
+		if lock > 0 {
+			attrs = append(attrs, "lockout", lock)
+		}
+		p.log.Warn("registration refused: invitation not accepted", attrs...)
+		fi.result, fi.reason = resultFailure, reasonInvalidInvitation
+		return true
+	case errors.Is(err, realm.ErrUsernameTaken):
+		// Only someone holding a valid invitation gets this far. Counting
+		// it as a failure bounds how many names they can probe.
+		p.ipLimit.Fail(ipKey)
+		p.log.Info("registration refused: username taken", "app", a.name, "realm", a.realm.Name(), "client", fi.client)
+		fi.result, fi.reason = resultFailure, reasonUsernameTaken
+		return true
+	case errors.As(err, &ue):
+		fi.result, fi.reason, fi.detail = resultFailure, reasonInvalidUsername, ue.Reason
+		return true
+	case errors.As(err, &pe):
+		fi.result, fi.reason, fi.detail = resultFailure, reasonPasswordPolicy, pe.Reason
+		return true
+	case err != nil:
+		return p.unavailable(w, a, config.OpRegister, "register", err)
+	}
+
+	// The account exists from here on, whatever happens to the session.
+	ns, ok := p.startSession(ctx, w, a, fi, config.OpRegister, sess, u, remember)
+	if !ok {
+		p.log.Error("account was registered but no session could be started; the user can log in",
+			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)
+		return false
+	}
+	fi.invitationID = inv.ID
+	p.log.Info("registration succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
+		"session_id", ns.ID, "invitation_id", inv.ID, "client", fi.client)
 	return true
 }
 

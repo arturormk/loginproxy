@@ -64,6 +64,17 @@ commands:
   token show   ID
   token revoke ID
   token revoke-all --realm R (NAME | --id ID)
+  invitation create --realm R [--app APP] [--expires 7d] [--uses N] [--name LABEL]
+                                           create a registration invitation; only
+                                           the token is printed on stdout, once
+  invitation list   --realm R [--app APP] [--all]
+  invitation show   --realm R ID
+  invitation revoke --realm R ID
+  app list                                 list applications and their capabilities
+  app key create APP [--name LABEL]        issue an application API key; only the
+                                           key is printed on stdout, once
+  app key list [APP] [--all]
+  app key revoke ID
   config check [--config PATH]             validate a configuration file
   version                                  print the version
 
@@ -152,6 +163,14 @@ func run(ctx context.Context, args []string, e *env) int {
 			break
 		}
 		err = tokenCmd(ctx, rest[0], rest[1:], e)
+	case "invitation":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = invitationCmd(ctx, rest[0], rest[1:], e)
+	case "app":
+		err = appCmd(ctx, rest, e)
 	default:
 		err = errUsage
 	}
@@ -580,7 +599,7 @@ func configCheck(args []string, e *env) int {
 		fmt.Fprintf(e.stdout, "  route %-20s application %-20s -> %s\n", r["route"], r["application"], r["upstream"])
 	}
 	for _, name := range sortedRealms(cfg) {
-		fmt.Fprintf(e.stdout, "  realm %-20s database %s\n", name, cfg.Realms[name].Database)
+		fmt.Fprintf(e.stdout, "  realm %-20s database %s (registration: %s)\n", name, cfg.Realms[name].Database, cfg.Realms[name].Registration)
 	}
 	for _, sc := range scopeSummary(cfg) {
 		fmt.Fprintf(e.stdout, "  scope %-20s realm %-26s cookie %s\n", sc["scope"], sc["realm"], sc["cookie"])
@@ -593,6 +612,12 @@ func configCheck(args []string, e *env) int {
 		if a["access_tokens"] == "true" {
 			tokens = ", access tokens"
 		}
+		if a["registration"] == "true" {
+			tokens += ", registration"
+		}
+		if a["capabilities"] != "" {
+			tokens += ", capabilities " + a["capabilities"]
+		}
 		fmt.Fprintf(e.stdout, "  app   %-20s scope %-26s authentication %s%s\n", a["application"], a["session_scope"], a["authentication"], tokens)
 	}
 	if cfg.Sessions.Database != "" {
@@ -600,6 +625,9 @@ func configCheck(args []string, e *env) int {
 	}
 	if cfg.Administration.Socket != "" {
 		fmt.Fprintf(e.stdout, "  administration socket %s\n", cfg.Administration.Socket)
+	}
+	if cfg.ApplicationAPI.Socket != "" {
+		fmt.Fprintf(e.stdout, "  application API socket %s\n", cfg.ApplicationAPI.Socket)
 	}
 	return 0
 }
@@ -645,7 +673,8 @@ func appSummary(cfg *config.Config) []map[string]string {
 	for _, name := range slices.Sorted(maps.Keys(cfg.Applications)) {
 		a := cfg.Applications[name]
 		out = append(out, map[string]string{"application": name, "session_scope": a.SessionScope,
-			"authentication": a.Authentication, "access_tokens": strconv.FormatBool(a.AccessTokens)})
+			"authentication": a.Authentication, "access_tokens": strconv.FormatBool(a.AccessTokens),
+			"registration": strconv.FormatBool(a.Endpoints.Register != ""), "capabilities": strings.Join(a.Capabilities, ",")})
 	}
 	return out
 }

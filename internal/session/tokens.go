@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"loginproxy/internal/ids"
+	"loginproxy/internal/secret"
 )
 
 // Access tokens are opaque, long-lived bearer credentials for programmatic
@@ -112,7 +113,7 @@ func (m *Manager) CreateToken(ctx context.Context, req TokenRequest) (AccessToke
 	if req.Lifetime > 0 {
 		exp = sql.NullInt64{Int64: ms(now.Add(req.Lifetime)), Valid: true}
 	}
-	secret, hash := newSecret(accessTokenPrefix)
+	tok, hash := secret.New(accessTokenPrefix)
 	id := ids.NewUUID()
 	_, err := m.db.ExecContext(ctx, `
 		INSERT INTO access_tokens (id, token_hash, name, scope, realm, user_id, applications, created_at, expires_at)
@@ -123,7 +124,7 @@ func (m *Manager) CreateToken(ctx context.Context, req TokenRequest) (AccessToke
 	}
 	m.log.Info("access token created", "token_id", id, "realm", pol.Realm, "user_id", req.UserID, "scope", req.Scope)
 	t, err := m.getToken(ctx, "id = ?", id)
-	return t, secret, err
+	return t, tok, err
 }
 
 const tokenColumns = `id, name, scope, realm, user_id, applications, created_at, expires_at, last_used_at, revoked_at, revoke_reason`
@@ -179,8 +180,8 @@ func (m *Manager) Token(ctx context.Context, id string) (AccessToken, error) {
 // ValidateToken returns the live access token a secret designates and
 // records its use. Scope and application restrictions are the caller's to
 // check.
-func (m *Manager) ValidateToken(ctx context.Context, secret string) (AccessToken, error) {
-	hash, ok := hashSecret(accessTokenPrefix, secret)
+func (m *Manager) ValidateToken(ctx context.Context, token string) (AccessToken, error) {
+	hash, ok := secret.Hash(accessTokenPrefix, token)
 	if !ok {
 		return AccessToken{}, ErrNoToken
 	}

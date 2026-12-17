@@ -31,6 +31,45 @@ type Administration struct {
 	SocketFileMode os.FileMode `yaml:"-"`
 }
 
+// ApplicationAPI configures the internal application API (BLUEPRINT §28),
+// through which applications use the capabilities granted to them. It is
+// only reachable through a Unix domain socket, and every request must carry
+// an application key.
+type ApplicationAPI struct {
+	Socket     string `yaml:"socket"`
+	SocketMode string `yaml:"socket_mode"` // default 0660
+
+	SocketFileMode os.FileMode `yaml:"-"`
+}
+
+// DefaultApplicationAPISocketMode lets the service's group connect;
+// applications are identified by their keys, not by the socket.
+const DefaultApplicationAPISocketMode = "0660"
+
+func (a *ApplicationAPI) validate(p *problems) {
+	if a.Socket == "" {
+		if a.SocketMode != "" {
+			p.add("application_api.socket_mode: set without application_api.socket")
+		}
+		return
+	}
+	if !filepath.IsAbs(a.Socket) || filepath.Clean(a.Socket) != a.Socket {
+		p.add("application_api.socket: must be an absolute, clean path")
+	}
+	if a.SocketMode == "" {
+		a.SocketMode = DefaultApplicationAPISocketMode
+	}
+	m, err := strconv.ParseUint(a.SocketMode, 8, 32)
+	switch {
+	case err != nil || m > 0o777:
+		p.add("application_api.socket_mode: must be an octal file mode such as \"0660\"")
+	case m&0o007 != 0:
+		p.add("application_api.socket_mode: must not grant access to other users")
+	default:
+		a.SocketFileMode = os.FileMode(m)
+	}
+}
+
 // PasswordHashing holds the Argon2id parameters shared by all realms.
 type PasswordHashing struct {
 	Memory        Size   `yaml:"memory"`         // default 64MiB
@@ -46,7 +85,17 @@ type Realm struct {
 	Database string       `yaml:"database"`
 	Username LengthPolicy `yaml:"username"`
 	Password LengthPolicy `yaml:"password"`
+	// Registration is the self-service registration policy (BLUEPRINT
+	// §20): "admin" (default; only administrators create accounts) or
+	// "invitation" (registration endpoints accept a valid invitation).
+	Registration string `yaml:"registration"`
 }
+
+// Registration policies.
+const (
+	RegistrationAdmin      = "admin"
+	RegistrationInvitation = "invitation"
+)
 
 // LengthPolicy bounds the length of usernames or passwords.
 type LengthPolicy struct {
@@ -171,6 +220,16 @@ func (c *Config) validateRealms(p *problems) {
 			databases[r.Database] = name
 		}
 
+		switch r.Registration {
+		case "":
+			r.Registration = RegistrationAdmin
+		case RegistrationAdmin, RegistrationInvitation:
+		case "open", "approval":
+			p.add("%s.registration: %q is not supported yet; use admin or invitation", where, r.Registration)
+		default:
+			p.add("%s.registration: must be admin or invitation", where)
+		}
+
 		u := &r.Username
 		if u.MinLength == 0 {
 			u.MinLength = DefaultUsernameMin
@@ -210,6 +269,7 @@ func (c *Config) validateRealms(p *problems) {
 		claim(c.Server.ListenAddress, "server.listen")
 	}
 	claim(c.Administration.Socket, "administration.socket")
+	claim(c.ApplicationAPI.Socket, "application_api.socket")
 	claim(c.Sessions.Database, "sessions.database")
 	for _, name := range sortedKeys(c.Realms) {
 		if r := c.Realms[name]; r != nil {

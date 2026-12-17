@@ -82,6 +82,7 @@ type forwardInfo struct {
 	// Authentication operation metadata.
 	operation, result, reason, detail string
 	endedSessionID, endedUserID       string
+	invitationID                      string
 
 	// Response instructions.
 	setCookie   *http.Cookie
@@ -217,6 +218,7 @@ func (fi *forwardInfo) apply(h http.Header) {
 	set(protocol.HeaderResultDetail, fi.detail)
 	set(protocol.HeaderEndedSessionID, fi.endedSessionID)
 	set(protocol.HeaderEndedUserID, fi.endedUserID)
+	set(protocol.HeaderInvitationID, fi.invitationID)
 }
 
 func newTransport(rc *config.Route) *http.Transport {

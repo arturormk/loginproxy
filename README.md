@@ -9,7 +9,7 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
 do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 4 (multiple applications and programmatic access).**
+> **Status: Milestone 5 (registration and invitations).**
 > The following work:
 >
 > - routing, trusted ingress, header sanitisation and streaming proxying
@@ -19,10 +19,13 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 >   authentication
 > - CSRF protection and rate limiting on authentication endpoints
 > - opaque access tokens for scripts, agents and service accounts
+> - invitation-based registration, with atomic invitation consumption
+> - an application API through which applications create and manage
+>   their own invitations, using capabilities and application keys
 > - administration through `loginproxyctl`
 >
-> Registration (M5) and session variables (M6) do not exist yet. Not for
-> production use.
+> Session variables (M6) do not exist yet. Open registration is not
+> supported. Not for production use.
 
 ## Layout
 
@@ -31,15 +34,18 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 | `cmd/loginproxy` | the server |
 | `cmd/loginproxyctl` | administration CLI |
 | `internal/admin` | administrative API (Unix socket) and its client |
-| `internal/authreq` | strict parsing of login and password-change bodies |
+| `internal/appapi` | application API (Unix socket, application keys, capabilities) |
+| `internal/authreq` | strict parsing of authentication request bodies |
 | `internal/config` | strict YAML loading and validation |
 | `internal/ids` | UUID generation and validation |
+| `internal/jsonapi` | strict JSON handling shared by the local APIs |
 | `internal/password` | Argon2id hashing, normalisation, password policy |
 | `internal/protocol` | reserved header namespace and protocol header names |
 | `internal/proxy` | ingress checks, routing, sanitisation, sessions, authentication operations, proxying |
 | `internal/ratelimit` | in-memory failed-attempt limiter |
-| `internal/realm` | realm databases, accounts, authentication |
-| `internal/session` | session database, tokens, expiry, revocation |
+| `internal/realm` | realm databases, accounts, authentication, invitations, registration |
+| `internal/secret` | generation and hashing of bearer secrets |
+| `internal/session` | session database, access tokens, application keys, expiry, revocation |
 | `internal/sqlitedb` | shared SQLite opening, file safety and migrations |
 | `internal/unixsock` | private Unix socket listeners, peer credentials |
 | `examples/refapp` | reference downstream application (development only) |
@@ -115,6 +121,23 @@ TOKEN=$(loginproxyctl token create --realm internal --scope main \
 curl -H "Authorization: Bearer $TOKEN" -H 'X-Gateway-Route: demo' localhost:9000/whoami
 loginproxyctl token list --realm internal backup-agent
 loginproxyctl token revoke TOKEN-UUID
+```
+
+Self-service registration needs a realm with `registration: invitation`
+and an application with a `register` endpoint (the `community` realm and
+`forum` application in the example configuration):
+
+```sh
+TOKEN=$(loginproxyctl invitation create --realm community --app forum --uses 1 --expires 7d)
+# hand the invitee https://forum.example/register#$TOKEN
+loginproxyctl invitation list --realm community
+```
+
+Applications granted capabilities can do the same themselves through the
+application API, with a key an administrator issues:
+
+```sh
+loginproxyctl app key create forum --name production    # prints the key once
 ```
 
 Run `loginproxyctl help` for every command. Passwords can also be piped in

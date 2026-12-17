@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -81,9 +82,29 @@ type Application struct {
 	// (Authorization: Bearer lpt1_...) issued for its session scope.
 	AccessTokens bool `yaml:"access_tokens"`
 
+	// Capabilities the application may use through the application API
+	// (BLUEPRINT §28). Nothing is granted by default.
+	Capabilities []string `yaml:"capabilities"`
+
 	// Derived during validation.
-	Endpoint map[string]string `yaml:"-"` // "POST /path" -> operation
+	Endpoint  map[string]string `yaml:"-"` // "POST /path" -> operation
+	RealmName string            `yaml:"-"` // realm of the session scope
 }
+
+// HasCapability reports whether the application was granted a capability.
+func (a *Application) HasCapability(c string) bool { return slices.Contains(a.Capabilities, c) }
+
+// Application API capabilities.
+const (
+	CapInvitationCreate = "invitation.create"
+	CapInvitationList   = "invitation.list"
+	CapInvitationRevoke = "invitation.revoke"
+)
+
+var capabilities = []string{CapInvitationCreate, CapInvitationList, CapInvitationRevoke}
+
+// plannedCapabilities are named in the blueprint but not implemented yet.
+var plannedCapabilities = []string{"session.status", "session.variables"}
 
 // Endpoints locates the authentication operations in the application's URL
 // space, as "POST /path".
@@ -92,6 +113,7 @@ type Endpoints struct {
 	Logout    string `yaml:"logout"`
 	LogoutAll string `yaml:"logout_all"`
 	Password  string `yaml:"password"`
+	Register  string `yaml:"register"`
 }
 
 // Operation names.
@@ -100,6 +122,7 @@ const (
 	OpLogout    = "logout"
 	OpLogoutAll = "logout_all"
 	OpPassword  = "password"
+	OpRegister  = "register"
 )
 
 // LoginRateLimit configures brute-force protection for authentication
@@ -216,7 +239,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		if a.SessionScope != "" {
 			p.add("%s.authentication: \"none\" cannot be combined with a session scope", where)
 		}
-		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 || a.Realm != "" || a.AccessTokens {
+		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 || a.Realm != "" || a.AccessTokens || len(a.Capabilities) > 0 {
 			p.add("%s: authentication settings require a session_scope", where)
 		}
 		return
@@ -233,8 +256,11 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 	scope, ok := c.SessionScopes[a.SessionScope]
 	if !ok {
 		p.add("%s.session_scope: unknown session scope %q", where, a.SessionScope)
-	} else if scope != nil && a.Realm != "" && a.Realm != scope.Realm {
-		p.add("%s.realm: %q differs from the realm of session scope %q (%q)", where, a.Realm, a.SessionScope, scope.Realm)
+	} else if scope != nil {
+		if a.Realm != "" && a.Realm != scope.Realm {
+			p.add("%s.realm: %q differs from the realm of session scope %q (%q)", where, a.Realm, a.SessionScope, scope.Realm)
+		}
+		a.RealmName = scope.Realm
 	}
 
 	if a.Authentication == AuthOptional && (len(a.PublicPaths) > 0 || a.LoginRedirect != "") {
@@ -266,6 +292,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		{OpLogout, a.Endpoints.Logout},
 		{OpLogoutAll, a.Endpoints.LogoutAll},
 		{OpPassword, a.Endpoints.Password},
+		{OpRegister, a.Endpoints.Register},
 	} {
 		if e.spec == "" {
 			continue
@@ -281,6 +308,33 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 			continue
 		}
 		a.Endpoint[key] = e.op
+	}
+
+	rc := c.Realms[a.RealmName]
+	if a.Endpoints.Register != "" && rc != nil && rc.Registration != RegistrationInvitation {
+		p.add("%s.endpoints.register: realm %q does not allow registration (set realms.%s.registration: invitation)",
+			where, a.RealmName, a.RealmName)
+	}
+
+	seen := map[string]bool{}
+	for _, cp := range a.Capabilities {
+		switch {
+		case seen[cp]:
+			p.add("%s.capabilities: %q listed twice", where, cp)
+		case slices.Contains(plannedCapabilities, cp):
+			p.add("%s.capabilities: %q is not supported yet", where, cp)
+		case !slices.Contains(capabilities, cp):
+			p.add("%s.capabilities: unknown capability %q (known: %s)", where, cp, strings.Join(capabilities, ", "))
+		}
+		seen[cp] = true
+	}
+	if len(a.Capabilities) > 0 && c.ApplicationAPI.Socket == "" {
+		p.add("%s.capabilities: granted, but application_api.socket is not configured", where)
+	}
+	if a.HasCapability(CapInvitationCreate) && a.Endpoints.Register == "" {
+		// Invitations created by an application are only valid at its own
+		// registration endpoint.
+		p.add("%s.capabilities: invitation.create requires endpoints.register", where)
 	}
 }
 

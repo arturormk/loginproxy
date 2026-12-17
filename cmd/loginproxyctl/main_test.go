@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"loginproxy/internal/admin"
+	"loginproxy/internal/config"
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
 	"loginproxy/internal/session"
@@ -52,7 +53,11 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sm.Close() })
-	srv := &http.Server{Handler: admin.NewServer(mgr, sm, nil)}
+	apps := map[string]*config.Application{
+		"web": {RealmName: "internal", SessionScope: "web", Authentication: config.AuthOptional,
+			Endpoints: config.Endpoints{Register: "POST /register"}, Capabilities: []string{config.CapInvitationCreate}},
+	}
+	srv := &http.Server{Handler: admin.NewServer(mgr, sm, nil).SetApplications(apps)}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	return &harness{t: t, socket: socket, realm: rl, sessions: sm}
@@ -343,5 +348,72 @@ func TestServiceAccountAndTokenCommands(t *testing.T) {
 	r = h.call("", false, nil, "token", "revoke-all", "--realm", "internal", "backup-agent")
 	if r.code != 0 || !strings.Contains(r.stdout, "revoked 1 access tokens") {
 		t.Errorf("revoke-all: %+v", r)
+	}
+}
+
+func TestInvitationAndAppKeyCommands(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	r := h.call("", false, nil, "invitation", "create", "--realm", "internal", "--app", "web", "--uses", "2", "--expires", "3d", "--name", "pilot")
+	if r.code != 0 {
+		t.Fatalf("create: %+v", r)
+	}
+	token := strings.TrimSpace(r.stdout)
+	if !strings.HasPrefix(token, realm.InvitationPrefix) || strings.Count(r.stdout, "\n") != 1 || !strings.Contains(r.stderr, "cannot be shown again") {
+		t.Errorf("stdout should hold only the token: %+v", r)
+	}
+	u, inv, err := h.realm.Register(ctx, realm.Registration{Username: "invitee", Password: "invitee-password", Invitation: token, Application: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r = h.call("", false, nil, "invitation", "list", "--realm", "internal")
+	if r.code != 0 || !strings.Contains(r.stdout, inv.ID) || !strings.Contains(r.stdout, "1/2") || !strings.Contains(r.stdout, "administrator") {
+		t.Errorf("list: %+v", r)
+	}
+	r = h.call("", false, nil, "invitation", "show", "--realm", "internal", inv.ID)
+	if r.code != 0 || !strings.Contains(r.stdout, u.ID) || !strings.Contains(r.stdout, "pilot") {
+		t.Errorf("show: %+v", r)
+	}
+	r = h.call("", false, nil, "invitation", "revoke", "--realm", "internal", inv.ID, "--json")
+	var revoked realm.Invitation
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &revoked) != nil || revoked.State != realm.InvitationRevoked {
+		t.Errorf("revoke: %+v", r)
+	}
+	if r = h.call("", false, nil, "invitation", "list", "--realm", "internal"); !strings.Contains(r.stdout, "0 invitations") {
+		t.Errorf("revoked invitation listed: %s", r.stdout)
+	}
+	if r = h.call("", false, nil, "invitation", "create", "--realm", "internal", "--app", "nope"); r.code != 1 || !strings.Contains(r.stderr, "no registration endpoint") {
+		t.Errorf("unknown app: %+v", r)
+	}
+	if r = h.call("", false, nil, "invitation", "list"); r.code != 1 || !strings.Contains(r.stderr, "--realm") {
+		t.Errorf("missing realm: %+v", r)
+	}
+
+	r = h.call("", false, nil, "app", "list")
+	if r.code != 0 || !strings.Contains(r.stdout, "invitation.create") {
+		t.Errorf("app list: %+v", r)
+	}
+	r = h.call("", false, nil, "app", "key", "create", "web", "--name", "prod")
+	key := strings.TrimSpace(r.stdout)
+	if r.code != 0 || !strings.HasPrefix(key, "lpk1_") {
+		t.Fatalf("key create: %+v", r)
+	}
+	k, err := h.sessions.ValidateAppKey(ctx, key)
+	if err != nil || k.Application != "web" || k.Name != "prod" {
+		t.Fatalf("issued key %+v, %v", k, err)
+	}
+	if r = h.call("", false, nil, "app", "key", "list", "web"); !strings.Contains(r.stdout, k.ID) || !strings.Contains(r.stdout, "1 application keys") {
+		t.Errorf("key list: %+v", r)
+	}
+	if r = h.call("", false, nil, "app", "key", "revoke", k.ID); r.code != 0 {
+		t.Errorf("key revoke: %+v", r)
+	}
+	if _, err := h.sessions.ValidateAppKey(ctx, key); err == nil {
+		t.Error("revoked key still valid")
+	}
+	if r = h.call("", false, nil, "app", "key"); r.code != 2 {
+		t.Errorf("usage: %+v", r)
 	}
 }
