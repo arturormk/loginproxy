@@ -112,12 +112,21 @@ routes:
   vars2: {application: vars, upstream: %[2]q}
 `
 
-func newAuthEnv(t *testing.T) *authEnv {
+func newAuthEnv(t *testing.T) *authEnv { return newAuthEnvWith(t, nil) }
+
+// newAuthEnvWith is newAuthEnv with a custom downstream handler; nil means
+// the default one that echoes its view of the request as JSON.
+func newAuthEnvWith(t *testing.T, downstream http.Handler) *authEnv {
 	t.Helper()
 	e := &authEnv{t: t, hits: new(int), mu: &sync.Mutex{}, status: 200, logs: &syncBuf{}}
 	ds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		*e.hits++
+		if downstream != nil {
+			e.mu.Unlock()
+			downstream.ServeHTTP(w, r)
+			return
+		}
 		status, cookies, extra := e.status, e.setCookie, e.respHdr.Clone()
 		e.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
