@@ -15,10 +15,10 @@ import (
 	"slices"
 	"time"
 
-	"loginproxy/internal/config"
-	"loginproxy/internal/ids"
-	"loginproxy/internal/secret"
-	"loginproxy/internal/sqlitedb"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/secret"
+	"github.com/arturormk/loginproxy/internal/sqlitedb"
 )
 
 var spec = sqlitedb.Spec{

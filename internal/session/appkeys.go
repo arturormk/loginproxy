@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode"
 
-	"loginproxy/internal/ids"
-	"loginproxy/internal/secret"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/secret"
 )
 
 // Application keys authenticate applications to the internal application

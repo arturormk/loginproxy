@@ -14,13 +14,13 @@ import (
 	"sync"
 	"testing"
 
-	"loginproxy/internal/audit"
-	"loginproxy/internal/config"
-	"loginproxy/internal/metrics"
-	"loginproxy/internal/password"
-	"loginproxy/internal/protocol"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // echo is what the downstream test application reports about each request.

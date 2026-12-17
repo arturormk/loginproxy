@@ -6,10 +6,10 @@ import (
 	"net/url"
 	"time"
 
-	"loginproxy/internal/config"
-	"loginproxy/internal/ids"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // DefaultTokenLifetime applies when a token request names no lifetime.

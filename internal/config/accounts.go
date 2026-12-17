@@ -11,7 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/password"
 )
 
 // Logging selects log verbosity and format.

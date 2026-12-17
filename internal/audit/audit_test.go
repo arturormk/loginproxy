@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/metrics"
 )
 
 func TestRecords(t *testing.T) {

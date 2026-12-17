@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/ids"
 )
 
 // BenchmarkValidate measures concurrent session validation against a

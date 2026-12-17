@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"loginproxy/internal/password"
-	"loginproxy/internal/sqlitedb"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/sqlitedb"
 )
 
 var ctx = context.Background()

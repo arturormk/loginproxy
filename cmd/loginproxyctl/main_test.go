@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/config"
-	"loginproxy/internal/password"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
-	"loginproxy/internal/unixsock"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/unixsock"
 )
 
 type harness struct {

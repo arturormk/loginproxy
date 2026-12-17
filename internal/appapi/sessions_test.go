@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 const someUser = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

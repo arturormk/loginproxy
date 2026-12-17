@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode"
 
-	"loginproxy/internal/ids"
-	"loginproxy/internal/secret"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/secret"
 )
 
 // Access tokens are opaque, long-lived bearer credentials for programmatic

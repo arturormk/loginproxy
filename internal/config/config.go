@@ -25,7 +25,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/protocol"
 )
 
 // Defaults applied when a setting is omitted.

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"loginproxy/internal/jsonapi"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/jsonapi"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // SessionStatus is returned by GET /v1/sessions/{id}. It describes a

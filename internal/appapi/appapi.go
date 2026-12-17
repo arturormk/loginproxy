@@ -34,13 +34,13 @@ import (
 	"strings"
 	"time"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/audit"
-	"loginproxy/internal/config"
-	"loginproxy/internal/jsonapi"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
-	"loginproxy/internal/unixsock"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/jsonapi"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/unixsock"
 )
 
 // Limits on invitations created by applications. They are stricter than

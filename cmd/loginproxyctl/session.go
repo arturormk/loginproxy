@@ -6,8 +6,8 @@ import (
 	"io"
 	"text/tabwriter"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 func sessionCmd(ctx context.Context, sub string, args []string, e *env) error {

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 func invitationCmd(ctx context.Context, sub string, args []string, e *env) error {

@@ -12,13 +12,13 @@ import (
 	"strings"
 	"time"
 
-	"loginproxy/internal/audit"
-	"loginproxy/internal/authreq"
-	"loginproxy/internal/config"
-	"loginproxy/internal/password"
-	"loginproxy/internal/protocol"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/authreq"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // Operation results.

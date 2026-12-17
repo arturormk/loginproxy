@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/realm"
 )
 
 // Security tests for BLUEPRINT §35 that cut across features. The others

@@ -158,4 +158,5 @@ Known and accepted for version 1.0:
 
 ## Reporting a vulnerability
 
-Report it privately to the maintainers rather than in a public issue.
+Report it privately to the maintainers rather than in a public issue, as
+described in the repository's [SECURITY.md](../SECURITY.md).

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"loginproxy/internal/sqlitedb"
+	"github.com/arturormk/loginproxy/internal/sqlitedb"
 )
 
 // realmSpec identifies realm databases ("LPRM"), so that a configuration

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/password"
 )
 
 func invite(t *testing.T, r *Realm, req InvitationRequest) (Invitation, string) {

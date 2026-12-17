@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"loginproxy/internal/protocol"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // Session variables (ADR 0013): LoginProxy forwards an application's

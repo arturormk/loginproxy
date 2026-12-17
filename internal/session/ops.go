@@ -3,7 +3,7 @@ package session
 import (
 	"context"
 
-	"loginproxy/internal/sqlitedb"
+	"github.com/arturormk/loginproxy/internal/sqlitedb"
 )
 
 // Spec describes the sessions database, for backups and inspection.

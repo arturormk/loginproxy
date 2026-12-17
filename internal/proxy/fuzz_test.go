@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/protocol"
 )
 
 // FuzzRequestSanitisation checks that no header the application could

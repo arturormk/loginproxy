@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"net/url"
 
-	"loginproxy/internal/ids"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // User is an account as the API reports it.

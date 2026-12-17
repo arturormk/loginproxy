@@ -17,13 +17,13 @@ import (
 	"sync"
 	"time"
 
-	"loginproxy/internal/audit"
-	"loginproxy/internal/config"
-	"loginproxy/internal/metrics"
-	"loginproxy/internal/protocol"
-	"loginproxy/internal/ratelimit"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/ratelimit"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // Deps are the services the proxy authenticates against. They may be nil

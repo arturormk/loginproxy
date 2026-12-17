@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // takeBearer removes a LoginProxy access token from the Authorization

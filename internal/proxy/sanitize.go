@@ -5,7 +5,7 @@ import (
 	"net/textproto"
 	"strings"
 
-	"loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/protocol"
 )
 
 // Forwarding metadata that LoginProxy regenerates from its own view of the

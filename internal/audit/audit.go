@@ -21,7 +21,7 @@ import (
 	"os"
 	"sync"
 
-	"loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/metrics"
 )
 
 // Outcomes.

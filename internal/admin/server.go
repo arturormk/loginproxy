@@ -50,15 +50,15 @@ import (
 	"log/slog"
 	"net/http"
 
-	"loginproxy/internal/audit"
-	"loginproxy/internal/config"
-	"loginproxy/internal/jsonapi"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/jsonapi"
 
-	"loginproxy/internal/password"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
-	"loginproxy/internal/unixsock"
-	"loginproxy/internal/version"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/unixsock"
+	"github.com/arturormk/loginproxy/internal/version"
 )
 
 // maxBody bounds request bodies; administrative requests are tiny.

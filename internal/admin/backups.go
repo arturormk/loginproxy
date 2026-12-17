@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"loginproxy/internal/backup"
-	"loginproxy/internal/version"
+	"github.com/arturormk/loginproxy/internal/backup"
+	"github.com/arturormk/loginproxy/internal/version"
 )
 
 // BackupRequest is the body of POST /v1/backups.

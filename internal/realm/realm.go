@@ -10,8 +10,8 @@ import (
 	"sort"
 	"time"
 
-	"loginproxy/internal/ids"
-	"loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/password"
 )
 
 // Status is an account's activation state.

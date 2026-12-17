@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/password"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 func sources(t *testing.T, dir string) ([]Source, *realm.Realm) {

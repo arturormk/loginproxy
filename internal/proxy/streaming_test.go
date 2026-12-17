@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/protocol"
 )
 
 // These tests cover BLUEPRINT §31 (large binary files, streaming and range

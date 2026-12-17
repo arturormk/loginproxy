@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/realm"
 )
 
 func (e *authEnv) invitation(req realm.InvitationRequest) (realm.Invitation, string) {

@@ -1,5 +1,8 @@
 # LoginProxy
 
+[![CI](https://github.com/arturormk/loginproxy/actions/workflows/ci.yml/badge.svg)](https://github.com/arturormk/loginproxy/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Authentication and session management as an independent infrastructure
 service. Applications run behind LoginProxy and receive a verified user UUID
 and session UUID in trusted HTTP headers. They never see usernames, passwords
@@ -44,6 +47,9 @@ decisions made during implementation.
 >
 > Open registration and anonymous sessions are not supported. LoginProxy
 > has had no independent security audit.
+>
+> There are no releases yet: build from `main`, and expect configuration
+> and protocol details to change before 1.0.
 
 ## Layout
 
@@ -80,6 +86,7 @@ decisions made during implementation.
 ## Build and test
 
 ```sh
+git clone https://github.com/arturormk/loginproxy.git && cd loginproxy
 make check   # gofmt, go vet, go test (Go 1.27+)
 make race    # tests with the race detector
 make build   # bin/loginproxy, bin/loginproxyctl, bin/refapp
@@ -169,3 +176,12 @@ loginproxyctl app key create forum --name production    # prints the key once
 
 Run `loginproxyctl help` for every command. Passwords can also be piped in
 with `--password-stdin`; they are never accepted as command-line arguments.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately
+as described in [SECURITY.md](SECURITY.md), not in a public issue.
+
+## Licence
+
+[MIT](LICENSE).

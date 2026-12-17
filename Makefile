@@ -1,5 +1,5 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1.0-dev)
-LDFLAGS := -s -w -X loginproxy/internal/version.Version=$(VERSION)
+LDFLAGS := -s -w -X github.com/arturormk/loginproxy/internal/version.Version=$(VERSION)
 GOFLAGS := -trimpath
 
 .PHONY: all build test race vet fmt check e2e fuzz bench clean

@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/audit"
-	"loginproxy/internal/config"
-	"loginproxy/internal/protocol"
+	"github.com/arturormk/loginproxy/internal/audit"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/protocol"
 )
 
 // recorder is a downstream server that remembers the last request headers.

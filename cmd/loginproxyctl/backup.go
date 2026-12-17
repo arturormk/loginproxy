@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"text/tabwriter"
 
-	"loginproxy/internal/backup"
+	"github.com/arturormk/loginproxy/internal/backup"
 )
 
 func backupCmd(ctx context.Context, sub string, args []string, e *env) error {

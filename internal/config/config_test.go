@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/password"
 )
 
 const validYAML = `

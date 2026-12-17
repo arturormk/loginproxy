@@ -1,4 +1,4 @@
-module loginproxy
+module github.com/arturormk/loginproxy
 
 go 1.27
 

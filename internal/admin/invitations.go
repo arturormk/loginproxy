@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"loginproxy/internal/config"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // Invitation defaults (BLUEPRINT §22).

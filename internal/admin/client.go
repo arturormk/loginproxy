@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"time"
 
-	"loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/realm"
 )
 
 // Client talks to the administrative API over its Unix socket.

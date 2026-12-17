@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode"
 
-	"loginproxy/internal/ids"
-	"loginproxy/internal/secret"
+	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/secret"
 )
 
 // Registration invitations (BLUEPRINT §20, §22). An invitation authorises

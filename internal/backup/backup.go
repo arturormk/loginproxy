@@ -22,9 +22,9 @@ import (
 	"strings"
 	"time"
 
-	"loginproxy/internal/realm"
-	"loginproxy/internal/session"
-	"loginproxy/internal/sqlitedb"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/sqlitedb"
 )
 
 // Database kinds, as recorded in the manifest.

@@ -8,8 +8,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/session"
 )
 
 // stringList is a repeatable string flag.

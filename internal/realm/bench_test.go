@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/password"
 )
 
 // BenchmarkAuthenticate measures password logins with the default Argon2id

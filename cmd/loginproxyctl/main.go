@@ -24,10 +24,10 @@ import (
 
 	"golang.org/x/term"
 
-	"loginproxy/internal/admin"
-	"loginproxy/internal/config"
-	"loginproxy/internal/realm"
-	"loginproxy/internal/version"
+	"github.com/arturormk/loginproxy/internal/admin"
+	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/realm"
+	"github.com/arturormk/loginproxy/internal/version"
 )
 
 const defaultSocket = "/run/loginproxy/admin.sock"

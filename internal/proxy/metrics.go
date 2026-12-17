@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/metrics"
 )
 
 // proxyMetrics are the proxy's operational metrics (ADR 0016). Security
