@@ -14,7 +14,7 @@ Instead of implementing authentication, applications will operate behind LoginPr
 
 An application should be able to identify an authenticated user without knowing their username, password, authentication mechanism or session credentials.
 
-LoginProxy originates from the development of VaultDB and Sideboard, but it is intended to be a completely independent, general-purpose project.
+LoginProxy originates from the development of VaultDB and Sideband, but it is intended to be a completely independent, general-purpose project.
 
 Its architecture must not depend on either application.
 
@@ -120,7 +120,7 @@ The expected deployment architecture is:
         |
         +-------------------+-------------------+
         |                   |                   |
-      VaultDB            Sideboard           Wherzdat
+      VaultDB            Sideband           Wherzdat
 
 NGINX is responsible for:
 
@@ -693,7 +693,7 @@ Applications sharing an authentication realm may participate in common authentic
 
 This shall allow, for example:
 
-- Authentication in Sideboard to establish an identity recognised by VaultDB.
+- Authentication in Sideband to establish an identity recognised by VaultDB.
 - Several downstream servers implementing one application to recognise the same session.
 - Related applications to share authentication without sharing their application data.
 
@@ -827,11 +827,11 @@ Invitation validation, account creation and invitation consumption must be atomi
 
 Applications may be granted permission to create invitations through the internal application API.
 
-For example, Sideboard may request a single-use invitation valid for seven days.
+For example, Sideband may request a single-use invitation valid for seven days.
 
-LoginProxy returns the invitation information necessary for Sideboard to construct a registration link.
+LoginProxy returns the invitation information necessary for Sideband to construct a registration link.
 
-Sideboard is responsible for communicating that invitation to its intended recipient.
+Sideband is responsible for communicating that invitation to its intended recipient.
 
 LoginProxy shall not send registration emails or require knowledge of invitation recipients' email addresses.
 
@@ -1041,7 +1041,7 @@ Applications shall receive explicit, narrowly scoped capabilities.
 An example capability configuration is:
 
     applications:
-      sideboard:
+      sideband:
         realm: community
         capabilities:
           - invitation.create
@@ -1180,7 +1180,7 @@ An illustrative configuration follows:
           logout: "POST /api/logout"
           password: "POST /api/password"
 
-      sideboard:
+      sideband:
         realm: internal
         session_scope: internal
         authentication: optional
@@ -1193,7 +1193,7 @@ An illustrative configuration follows:
           logout: "POST /logout"
           password: "POST /change-password"
 
-      public-sideboard:
+      public-sideband:
         realm: community
         session_scope: community
         authentication: optional
@@ -1217,12 +1217,12 @@ An illustrative configuration follows:
         application: vaultdb
         upstream: "http://127.0.0.1:8082"
 
-      sideboard:
-        application: sideboard
+      sideband:
+        application: sideband
         upstream: "http://127.0.0.1:8083"
 
-      public-sideboard:
-        application: public-sideboard
+      public-sideband:
+        application: public-sideband
         upstream: "http://127.0.0.1:8084"
 
 This configuration is illustrative rather than a formal specification.
@@ -1468,7 +1468,7 @@ Actual performance measurements should guide optimisation rather than speculativ
 
 ## 36. Experimental development
 
-LoginProxy should initially be developed and tested independently of VaultDB and Sideboard.
+LoginProxy should initially be developed and tested independently of VaultDB and Sideband.
 
 A small reference downstream application shall be created to exercise the protocol.
 
@@ -1487,11 +1487,11 @@ This reference application may provide:
 
 The reference application shall not become a dependency of LoginProxy.
 
-Once the initial architecture has been validated, VaultDB and Sideboard should serve as real-world integration targets.
+Once the initial architecture has been validated, VaultDB and Sideband should serve as real-world integration targets.
 
 VaultDB will be particularly useful for validating transparent binary file handling and programmatic authentication.
 
-Sideboard will be particularly useful for testing registration, invitations, application profiles, session variables and authentication of both humans and AI agents.
+Sideband will be particularly useful for testing registration, invitations, application profiles, session variables and authentication of both humans and AI agents.
 
 Development findings should be documented, particularly where empirical results invalidate architectural assumptions.
 
@@ -1563,7 +1563,7 @@ Development findings should be documented, particularly where empirical results 
 ### Milestone 7 — Real-world integration
 
 - VaultDB integration.
-- Sideboard integration.
+- Sideband integration.
 - Human and AI agent authentication.
 - Large binary file handling.
 - Streaming and HTTP range requests.

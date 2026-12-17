@@ -16,7 +16,7 @@ server:
 
 applications:
   vaultdb: {}
-  sideboard:
+  sideband:
 
 routes:
   vaultdb-api:
@@ -26,9 +26,9 @@ routes:
     application: vaultdb
     upstream: "http://127.0.0.1:8082/media/"
     response_header_timeout: 30s
-  sideboard:
-    application: sideboard
-    upstream: "unix:/run/sideboard/http.sock"
+  sideband:
+    application: sideband
+    upstream: "unix:/run/sideband/http.sock"
 `
 
 func TestParseValid(t *testing.T) {
@@ -49,7 +49,7 @@ func TestParseValid(t *testing.T) {
 	if len(s.IngressPrefixes) != 3 {
 		t.Errorf("ingress prefixes = %v", s.IngressPrefixes)
 	}
-	if cfg.Applications["sideboard"] == nil {
+	if cfg.Applications["sideband"] == nil {
 		t.Error("null application should become an empty application")
 	}
 
@@ -63,8 +63,8 @@ func TestParseValid(t *testing.T) {
 	if media.DialTimeout != DefaultDialTimeout {
 		t.Error("dial timeout default not applied")
 	}
-	sb := cfg.Routes["sideboard"].Target
-	if sb.Network != "unix" || sb.SocketPath != "/run/sideboard/http.sock" {
+	sb := cfg.Routes["sideband"].Target
+	if sb.Network != "unix" || sb.SocketPath != "/run/sideband/http.sock" {
 		t.Errorf("unix upstream = %+v", sb)
 	}
 }
@@ -288,7 +288,7 @@ applications:
       logout: "POST /api/logout"
       logout_all: "POST /api/logout-all"
       password: "POST /api/password"
-  sideboard:
+  sideband:
     realm: internal
     session_scope: internal
     authentication: required
@@ -299,7 +299,7 @@ applications:
   plain: {}
 routes:
   vaultdb: {application: vaultdb, upstream: "http://127.0.0.1:1"}
-  sideboard: {application: sideboard, upstream: "http://127.0.0.1:2"}
+  sideband: {application: sideband, upstream: "http://127.0.0.1:2"}
   plain: {application: plain, upstream: "http://127.0.0.1:3"}
 `))
 	if err != nil {
