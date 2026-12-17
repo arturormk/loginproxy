@@ -1,0 +1,201 @@
+# Deploying LoginProxy
+
+This guide is for administrators installing LoginProxy on a Linux server,
+in front of one or more applications. For adapting an application, see
+[INTEGRATION.md](INTEGRATION.md).
+
+> LoginProxy is not yet production-ready (BLUEPRINT §37). Audit logging,
+> metrics, backup procedures and the security review are part of
+> Milestone 8.
+
+## The arrangement
+
+```
+client ──TLS──> NGINX ──unix──> LoginProxy ──unix──> application
+                 │                  │
+                 │ sets the route   │ authenticates, strips and sets
+                 │ and forwarding   │ identity headers, streams bodies
+                 │ headers          │
+```
+
+- **NGINX** terminates TLS and chooses a route for each request
+  (`X-Gateway-Route`). It overwrites any route or forwarding header the
+  client sent.
+- **LoginProxy** accepts connections only from NGINX: on a Unix socket that
+  NGINX's group can reach, or over TCP from addresses in `trusted_ingress`.
+- **Applications** accept connections only from LoginProxy, because they
+  trust the identity headers it sends.
+
+Every hop that trusts the previous one must be unreachable by anyone else.
+That is the whole security model, so check it on every server.
+
+## Users, groups and sockets
+
+| Account | Member of | Owns |
+|---|---|---|
+| `loginproxy` | each application's group | `/run/loginproxy` (0750), `/var/lib/loginproxy` (0700) |
+| `www-data` / `nginx` | `loginproxy` | nothing that matters here |
+| one per application, e.g. `notes` | — | `/run/notes` (0750) with the socket (0660) |
+
+```sh
+useradd --system --home /var/lib/loginproxy --shell /usr/sbin/nologin loginproxy
+usermod -aG loginproxy www-data          # NGINX reaches proxy.sock
+useradd --system --home /var/lib/notes --shell /usr/sbin/nologin notes
+usermod -aG notes loginproxy             # LoginProxy reaches the application, nobody else does
+```
+
+Group membership is the access control: add only LoginProxy to an
+application's group. The systemd units create the runtime directories with
+the right modes. Restart a service after changing its user's groups.
+
+Applications that can only listen on TCP should listen on `127.0.0.1` and
+accept the risk that every local user can reach them, or run in a network
+namespace that only LoginProxy shares.
+
+## Installing
+
+```sh
+make build
+install -m 0755 bin/loginproxy bin/loginproxyctl /usr/local/bin/
+install -d -m 0750 -o root -g loginproxy /etc/loginproxy
+install -m 0640 -o root -g loginproxy loginproxy.example.yaml /etc/loginproxy/loginproxy.yaml
+install -m 0644 deploy/systemd/loginproxy.service /etc/systemd/system/
+install -m 0644 deploy/nginx/loginproxy-common.conf /etc/nginx/snippets/
+install -m 0644 deploy/nginx/loginproxy.conf /etc/nginx/conf.d/
+```
+
+Edit the configuration, then validate it before starting:
+
+```sh
+loginproxyctl config check --config /etc/loginproxy/loginproxy.yaml
+systemctl daemon-reload
+systemctl enable --now loginproxy
+nginx -t && systemctl reload nginx
+```
+
+The unit runs `loginproxy -check` before starting, so a broken configuration
+never starts. A restart stops the running process first, though: run
+`loginproxyctl config check` before every restart. Missing realm and
+session databases are created at start-up, with mode 0600.
+
+## Hosts, cookies and single sign-on
+
+Session cookies are host-only (`__Host-lp-<scope>`, `Secure`,
+`SameSite=Lax`). Three consequences:
+
+- **The sign-in page must be on the application's host.** A cookie set by
+  `https://login.example.org/login` is never sent to
+  `https://notes.example.org`. Each application renders its sign-in page on
+  its own host. An API-only application can borrow one: an NGINX
+  `location` sends `/login` on its host to an application in the same
+  scope that renders the form.
+- **Single sign-on works between applications on the same host.** Put them
+  under different paths (`deploy/nginx/loginproxy.conf` shows both
+  layouts) and in the same session scope. Applications on different hosts
+  need separate sign-ins, even in the same scope.
+- **Plain HTTP needs `cookie: {secure: false}`.** Use it only for
+  development; the cookie then loses its `__Host-` prefix.
+
+The cross-origin checks compare `Origin` with `Host` when browsers don't
+send `Sec-Fetch-Site`. NGINX must pass the real host
+(`proxy_set_header Host $host`, in the snippet). On a non-default port,
+use `$host:$server_port` or list the origin in `trusted_origins`.
+
+## Who can reach what
+
+- **A realm is a membership.** Any account in a realm can sign in to any
+  scope of that realm, and so to every application in those scopes. Give
+  groups of people with different access their own realms.
+- **A session scope is a sign-in.** Applications in one scope share
+  sessions. Separate scopes on the same realm mean separate sign-ins for the
+  same accounts.
+- **`authentication: required`** keeps anonymous requests out of an
+  application entirely, except for `public_paths`.
+- **Access tokens** belong to one scope and may be limited to some of its
+  applications with `token create --app`. Limit every token you issue.
+
+For example, two Sideband servers for vaults with different members need
+two realms, `team-a` and `team-b`, each with its own scope and the server's
+application in it. A person in both teams has two accounts, with different
+UUIDs. Two applications with the same members can share a realm and keep
+separate scopes, or share a scope if they are served on one host.
+
+## Large files and streaming
+
+LoginProxy streams request and response bodies without buffering, honours
+`Expect: 100-continue`, passes range requests through, and stops reading
+from an application when the client goes away. The shared NGINX snippet
+turns off buffering and the body size limit for the same reason. Keep it
+that way, and let the application enforce its own limit. The timeouts that
+remain are:
+
+| Where | Setting | Default |
+|---|---|---|
+| NGINX | `proxy_read_timeout`, `proxy_send_timeout` | 1h in the snippet |
+| LoginProxy server | `read_header_timeout`, `idle_timeout` | 10s, 120s |
+| LoginProxy route | `response_header_timeout` | none |
+
+None of them limit how long a body may take once it is flowing.
+
+## Accounts and credentials
+
+```sh
+loginproxyctl user create --realm team alice              # prompts for a password
+loginproxyctl user create --realm team --service claude   # an agent
+loginproxyctl token create --realm team --scope notes --app notes --expires 90d claude
+loginproxyctl session revoke-all --realm team alice       # sign alice out everywhere
+loginproxyctl user disable --realm team alice             # also ends sessions and tokens
+```
+
+The administrative socket is mode 0600 and owned by `loginproxy`: run
+`loginproxyctl` with `sudo -u loginproxy`, or set
+`administration.socket_mode: "0660"` and add administrators to the group.
+
+## State and backups
+
+| Path | Contents | Lose it and |
+|---|---|---|
+| `/var/lib/loginproxy/realms/*.sqlite` | accounts, password hashes, invitations | every account in the realm is gone |
+| `/var/lib/loginproxy/sessions.sqlite` | session and token hashes, application keys | everyone signs in again; tokens and keys must be reissued |
+
+Both are SQLite databases in WAL mode. Copy them with `sqlite3 FILE ".backup
+DEST"` while LoginProxy runs, never with `cp`. Backups contain password
+hashes: store them like the originals. Restoring a realm restores accounts
+deleted since the backup, and their UUIDs. Documented backup and migration
+procedures are part of Milestone 8.
+
+## Logs
+
+LoginProxy logs to stderr, captured by the journal (`journalctl -u
+loginproxy`). Set `logging.format: json` for machine processing. Worth
+watching:
+
+- `login failed` and `authentication attempt refused by rate limit`:
+  password guessing.
+- `cross-origin session request rejected`: an attack, or an application
+  page on another origin that needs `trusted_origins`.
+- `access token used outside its scope`: a misconfigured agent, or a leaked
+  token.
+- `refused request from untrusted peer`: something other than NGINX is
+  connecting.
+
+Usernames, passwords, cookies and tokens are never logged.
+
+## Before going live
+
+- [ ] `loginproxyctl config check` passes, with no `secure: false`.
+- [ ] Only NGINX can connect to LoginProxy, and only LoginProxy can connect
+      to each application (check the socket modes, directory modes and
+      group memberships, or `trusted_ingress`).
+- [ ] No application is also reachable directly through NGINX or on a
+      public address.
+- [ ] Every host serving an application with sessions serves its sign-in
+      page too.
+- [ ] Realms match the groups of people who should have access.
+- [ ] Every access token is limited to the applications it needs, and
+      expires.
+- [ ] `/var/lib/loginproxy` is backed up with `.backup`.
+- [ ] `examples/deployment/check.sh` passes with the binaries you are
+      deploying.
+- [ ] Backends the applications use (VaultDB, databases) are reachable
+      only by those applications, never through NGINX or LoginProxy.

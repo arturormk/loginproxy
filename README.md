@@ -7,9 +7,11 @@ or session credentials.
 
 See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
-do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
+do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for installing and running it, and
+[docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 6 (limited session variables).**
+> **Status: Milestone 7 (real-world integration).**
 > The following work:
 >
 > - routing, trusted ingress, header sanitisation and streaming proxying
@@ -26,6 +28,9 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 >   by response patches; session status and variables through the
 >   application API
 > - administration through `loginproxyctl`
+> - cross-origin protection for every session-authenticated write
+> - integration and deployment guides, with an end-to-end check in
+>   `examples/deployment/check.sh`
 >
 > Open registration and anonymous sessions are not supported. Not for
 > production use.
@@ -52,6 +57,7 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 | `internal/sqlitedb` | shared SQLite opening, file safety and migrations |
 | `internal/unixsock` | private Unix socket listeners, peer credentials |
 | `examples/refapp` | reference downstream application (development only) |
+| `examples/deployment` | one application behind LoginProxy: configuration, systemd and an end-to-end check |
 | `deploy/nginx` | example NGINX configuration |
 | `deploy/systemd` | hardened systemd unit |
 | `loginproxy.example.yaml` | annotated configuration |

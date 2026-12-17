@@ -8,12 +8,12 @@
 ADR 0009 checks the origin of requests to authentication endpoints only.
 Every other application route was left to the application.
 
-Milestone 7 puts VaultDB behind LoginProxy. VaultDB changes the vault through
-`POST /api/<operation>`, `PUT /files/<path>` and tus uploads. Today a
-bearer token protects those routes, and VaultDB rejected cookies (its D25)
-because a cookie is ambient authority. Behind LoginProxy a person's browser
-reaches these routes with the session cookie, so any page the browser loads
-could try to make it send them.
+Milestone 7 puts real applications behind LoginProxy, starting with
+Sideband, whose browser client changes a shared vault through ordinary
+`POST`, `PUT` and upload requests. Behind LoginProxy a person's browser
+reaches those routes with the session cookie, so any page the browser loads
+could try to make it send them. VaultDB, the store underneath, rejected
+cookies for exactly this reason (its D25): a cookie is ambient authority.
 
 The cookie's `SameSite=Lax` (ADR 0008) does not settle this:
 
@@ -87,7 +87,7 @@ should list those origins in `trusted_origins`.
 
 ## Consequences
 
-- VaultDB, Sideband and other applications get CSRF protection for
+- Sideband and other applications get CSRF protection for
   cookie-authenticated writes without code of their own. They must keep
   their own state-changing operations off `GET`.
 - A browser-based client on another origin must either be listed in

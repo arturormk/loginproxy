@@ -1,0 +1,54 @@
+# LoginProxy in front of one application at https://notes.example.org.
+#
+# People sign in with a browser session; AI agents and scripts use access
+# tokens. The application listens on a Unix socket that only LoginProxy can
+# reach, and renders its own sign-in page at /login. Any data service it
+# uses as a backend (VaultDB, for example) stays private to it and is not a
+# route here. See docs/DEPLOYMENT.md and docs/INTEGRATION.md.
+#
+# NGINX: deploy/nginx/, with one location for the host:
+#     location / {
+#         include /etc/nginx/snippets/loginproxy-common.conf;
+#         proxy_set_header X-Gateway-Route notes;
+#     }
+#
+# Validate with:  loginproxyctl config check --config examples/deployment/loginproxy.yaml
+
+server:
+  listen: "unix:/run/loginproxy/proxy.sock"   # NGINX is in the loginproxy group
+  socket_mode: "0660"
+
+administration:
+  socket: "/run/loginproxy/admin.sock"
+
+# Everyone with an account in this realm can sign in: membership is the
+# realm. An application with different members needs its own realm.
+realms:
+  team:
+    database: "/var/lib/loginproxy/realms/team.sqlite"
+
+sessions:
+  database: "/var/lib/loginproxy/sessions.sqlite"
+
+session_scopes:
+  notes:
+    realm: team
+    remember_me: 30d
+
+applications:
+  notes:
+    session_scope: notes
+    authentication: required     # anonymous requests never reach the application
+    login_redirect: "/login"     # browsers are sent to the sign-in page, with ?next=
+    public_paths: ["/assets/"]
+    access_tokens: true          # agents: loginproxyctl token create ... --app notes
+    endpoints:
+      login: "POST /login"
+      logout: "POST /logout"
+      logout_all: "POST /logout-all"
+      password: "POST /password"
+
+routes:
+  notes:
+    application: notes
+    upstream: "unix:/run/notes/http.sock"

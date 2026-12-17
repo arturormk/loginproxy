@@ -1,0 +1,46 @@
+# An application behind LoginProxy (examples/deployment/loginproxy.yaml).
+#
+# The application trusts the identity headers it receives, so only
+# LoginProxy may be able to connect to its socket. systemd creates
+# /run/notes with mode 0750 and the notes group; the application creates
+# its socket there with mode 0660. Add only LoginProxy to that group:
+#
+#     useradd --system --home /var/lib/notes --shell /usr/sbin/nologin notes
+#     usermod -aG notes loginproxy        # nobody else
+#
+# A backend the application uses (VaultDB on 127.0.0.1 with its token, a
+# database) is the application's own business and is never routed by
+# NGINX or LoginProxy.
+
+[Unit]
+Description=Notes application behind LoginProxy
+After=network.target
+Before=loginproxy.service
+
+[Service]
+Type=simple
+User=notes
+Group=notes
+ExecStart=/usr/local/bin/notes --listen unix:/run/notes/http.sock
+Restart=on-failure
+RestartSec=2s
+
+RuntimeDirectory=notes
+RuntimeDirectoryMode=0750
+StateDirectory=notes
+UMask=0007
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
