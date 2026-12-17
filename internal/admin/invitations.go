@@ -52,6 +52,8 @@ type ApplicationInfo struct {
 	Registration   bool     `json:"registration"`
 	AccessTokens   bool     `json:"access_tokens"`
 	Capabilities   []string `json:"capabilities"`
+	// SessionVariables is the namespace limit in bytes; 0: disabled.
+	SessionVariables int `json:"session_variables"`
 }
 
 // CreateAppKeyRequest is the body of POST /v1/applications/{app}/keys.
@@ -189,6 +191,7 @@ func (s *Server) listApplications(w http.ResponseWriter, r *http.Request) {
 		out.Applications = append(out.Applications, ApplicationInfo{
 			Name: n, Realm: a.RealmName, SessionScope: a.SessionScope, Authentication: a.Authentication,
 			Registration: a.Endpoints.Register != "", AccessTokens: a.AccessTokens, Capabilities: caps,
+			SessionVariables: a.SessionVariables.MaxBytes,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

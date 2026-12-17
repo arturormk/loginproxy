@@ -86,10 +86,29 @@ type Application struct {
 	// (BLUEPRINT §28). Nothing is granted by default.
 	Capabilities []string `yaml:"capabilities"`
 
+	// SessionVariables gives the application a small namespace of
+	// variables in each browser session (ADR 0013).
+	SessionVariables SessionVariables `yaml:"session_variables"`
+
 	// Derived during validation.
 	Endpoint  map[string]string `yaml:"-"` // "POST /path" -> operation
 	RealmName string            `yaml:"-"` // realm of the session scope
 }
+
+// SessionVariables configures an application's session variables.
+type SessionVariables struct {
+	Enabled bool `yaml:"enabled"`
+	// MaxBytes bounds the compact JSON of the namespace. Default 4096,
+	// between 256 and 8192.
+	MaxBytes int `yaml:"max_bytes"`
+}
+
+// Session variable size limits (mirrored in package session).
+const (
+	DefaultSessionVariableBytes = 4096
+	MinSessionVariableBytes     = 256
+	MaxSessionVariableBytes     = 8192
+)
 
 // HasCapability reports whether the application was granted a capability.
 func (a *Application) HasCapability(c string) bool { return slices.Contains(a.Capabilities, c) }
@@ -99,12 +118,11 @@ const (
 	CapInvitationCreate = "invitation.create"
 	CapInvitationList   = "invitation.list"
 	CapInvitationRevoke = "invitation.revoke"
+	CapSessionStatus    = "session.status"
+	CapSessionVariables = "session.variables"
 )
 
-var capabilities = []string{CapInvitationCreate, CapInvitationList, CapInvitationRevoke}
-
-// plannedCapabilities are named in the blueprint but not implemented yet.
-var plannedCapabilities = []string{"session.status", "session.variables"}
+var capabilities = []string{CapInvitationCreate, CapInvitationList, CapInvitationRevoke, CapSessionStatus, CapSessionVariables}
 
 // Endpoints locates the authentication operations in the application's URL
 // space, as "POST /path".
@@ -239,7 +257,8 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		if a.SessionScope != "" {
 			p.add("%s.authentication: \"none\" cannot be combined with a session scope", where)
 		}
-		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 || a.Realm != "" || a.AccessTokens || len(a.Capabilities) > 0 {
+		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 ||
+			a.Realm != "" || a.AccessTokens || len(a.Capabilities) > 0 || a.SessionVariables != (SessionVariables{}) {
 			p.add("%s: authentication settings require a session_scope", where)
 		}
 		return
@@ -321,8 +340,6 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		switch {
 		case seen[cp]:
 			p.add("%s.capabilities: %q listed twice", where, cp)
-		case slices.Contains(plannedCapabilities, cp):
-			p.add("%s.capabilities: %q is not supported yet", where, cp)
 		case !slices.Contains(capabilities, cp):
 			p.add("%s.capabilities: unknown capability %q (known: %s)", where, cp, strings.Join(capabilities, ", "))
 		}
@@ -335,6 +352,20 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		// Invitations created by an application are only valid at its own
 		// registration endpoint.
 		p.add("%s.capabilities: invitation.create requires endpoints.register", where)
+	}
+
+	sv := &a.SessionVariables
+	switch {
+	case !sv.Enabled && sv.MaxBytes != 0:
+		p.add("%s.session_variables.max_bytes: set without enabled: true", where)
+	case sv.Enabled && sv.MaxBytes == 0:
+		sv.MaxBytes = DefaultSessionVariableBytes
+	}
+	if sv.Enabled && (sv.MaxBytes < MinSessionVariableBytes || sv.MaxBytes > MaxSessionVariableBytes) {
+		p.add("%s.session_variables.max_bytes: must be between %d and %d", where, MinSessionVariableBytes, MaxSessionVariableBytes)
+	}
+	if a.HasCapability(CapSessionVariables) && !sv.Enabled {
+		p.add("%s.capabilities: session.variables requires session_variables.enabled", where)
 	}
 }
 

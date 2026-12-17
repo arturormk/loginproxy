@@ -42,6 +42,7 @@ type authEnv struct {
 	// downstream behaviour overrides
 	status    int
 	setCookie []string
+	respHdr   http.Header
 }
 
 type syncBuf struct {
@@ -92,6 +93,11 @@ applications:
   api: {session_scope: web, access_tokens: true, endpoints: {logout: "POST /logout"}}
   cli: {session_scope: web, authentication: required, access_tokens: true}
   otherapi: {session_scope: other, access_tokens: true}
+  vars:
+    session_scope: web
+    access_tokens: true
+    session_variables: {enabled: true, max_bytes: 256}
+    endpoints: {login: "POST /login", logout: "POST /logout"}
 routes:
   app: {application: app, upstream: %[2]q}
   sso: {application: sso, upstream: %[2]q}
@@ -102,6 +108,8 @@ routes:
   api: {application: api, upstream: %[2]q}
   cli: {application: cli, upstream: %[2]q}
   otherapi: {application: otherapi, upstream: %[2]q}
+  vars: {application: vars, upstream: %[2]q}
+  vars2: {application: vars, upstream: %[2]q}
 `
 
 func newAuthEnv(t *testing.T) *authEnv {
@@ -110,7 +118,7 @@ func newAuthEnv(t *testing.T) *authEnv {
 	ds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		*e.hits++
-		status, cookies := e.status, e.setCookie
+		status, cookies, extra := e.status, e.setCookie, e.respHdr.Clone()
 		e.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
 		ec := echo{Path: r.URL.Path, Headers: map[string]string{}, Cookie: r.Header.Get("Cookie"),
@@ -122,6 +130,9 @@ func newAuthEnv(t *testing.T) *authEnv {
 		}
 		for _, c := range cookies {
 			w.Header().Add("Set-Cookie", c)
+		}
+		for k, vs := range extra {
+			w.Header()[k] = vs
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)

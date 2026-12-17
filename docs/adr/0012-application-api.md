@@ -74,8 +74,8 @@ an administrator running `loginproxyctl` each time.
   - `invitation.list`
   - `invitation.revoke`
 - Unknown names are configuration errors. `session.status` and
-  `session.variables` are named in the blueprint but rejected as "not
-  supported yet" (Milestone 6).
+  `session.variables` were rejected as "not supported yet" until
+  Milestone 6 added them (ADR 0013).
 - `invitation.create` requires the application to have a registration
   endpoint, because its invitations are valid only there.
 - A missing capability gets 403 `capability_required`, with the

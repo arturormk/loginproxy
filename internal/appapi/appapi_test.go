@@ -51,7 +51,10 @@ func start(t *testing.T) *fixture {
 	}
 	rl := realm.New("community", st, realm.Options{Usernames: realm.DefaultUsernamePolicy,
 		Passwords: password.Policy{MinLength: 8, MaxLength: 64}, Hasher: hasher, Logger: logger})
-	sm, _, err := session.Open(ctx, filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{}, logger)
+	sm, _, err := session.Open(ctx, filepath.Join(dir, "sessions.sqlite"), map[string]session.Policy{
+		"community": {Realm: "community", Idle: time.Hour, Absolute: 8 * time.Hour},
+		"other":     {Realm: "community", Idle: time.Hour, Absolute: 8 * time.Hour},
+	}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +66,12 @@ func start(t *testing.T) *fixture {
 		"wiki":   {RealmName: "community", Endpoints: reg, Capabilities: []string{config.CapInvitationCreate}},
 		"reader": {RealmName: "community", Capabilities: []string{config.CapInvitationList}},
 		"bare":   {RealmName: "community"},
+		"prefs": {RealmName: "community", SessionScope: "community",
+			SessionVariables: config.SessionVariables{Enabled: true, MaxBytes: 256},
+			Capabilities:     []string{config.CapSessionStatus, config.CapSessionVariables}},
+		"elsewhere": {RealmName: "community", SessionScope: "other",
+			SessionVariables: config.SessionVariables{Enabled: true, MaxBytes: 256},
+			Capabilities:     []string{config.CapSessionStatus, config.CapSessionVariables}},
 	}
 	srv := httptest.NewServer(NewServer(realm.NewManager(rl), sm, apps, logger))
 	t.Cleanup(srv.Close)

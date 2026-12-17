@@ -50,6 +50,20 @@ const (
 	HeaderInvitationID = "X-Auth-Invitation-Id"
 )
 
+// Session variable headers (ADR 0013). Values are base64url-encoded JSON
+// objects.
+const (
+	// HeaderSessionData and HeaderSessionVersion carry the application's
+	// variables on requests with a live browser session, when the
+	// application enabled them.
+	HeaderSessionData    = "X-LoginProxy-Session-Data"
+	HeaderSessionVersion = "X-LoginProxy-Session-Version"
+	// HeaderSessionPatch, on a downstream response, is a merge patch to
+	// apply; HeaderSessionIfVersion optionally makes it conditional.
+	HeaderSessionPatch     = "X-LoginProxy-Session-Patch"
+	HeaderSessionIfVersion = "X-LoginProxy-Session-If-Version"
+)
+
 // DefaultRouteHeader is the header through which the trusted ingress (NGINX)
 // names the route of a request, unless configured otherwise.
 const DefaultRouteHeader = "X-Gateway-Route"

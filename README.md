@@ -9,7 +9,7 @@ See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
 do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 
-> **Status: Milestone 5 (registration and invitations).**
+> **Status: Milestone 6 (limited session variables).**
 > The following work:
 >
 > - routing, trusted ingress, header sanitisation and streaming proxying
@@ -22,10 +22,13 @@ do, and [docs/adr/](docs/adr/) for the decisions made during implementation.
 > - invitation-based registration, with atomic invitation consumption
 > - an application API through which applications create and manage
 >   their own invitations, using capabilities and application keys
+> - per-application session variables, forwarded in a header and changed
+>   by response patches; session status and variables through the
+>   application API
 > - administration through `loginproxyctl`
 >
-> Session variables (M6) do not exist yet. Open registration is not
-> supported. Not for production use.
+> Open registration and anonymous sessions are not supported. Not for
+> production use.
 
 ## Layout
 

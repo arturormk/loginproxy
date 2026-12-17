@@ -127,6 +127,9 @@ applications:
     #   loginproxyctl token create --realm internal --scope main NAME
     access_tokens: true
 
+    # Session variables; the reference app shows them at /prefs.
+    session_variables: {enabled: true}
+
   # An application sharing the "main" sessions (single sign-on) that is
   # closed to anonymous users.
   intranet:
@@ -145,7 +148,15 @@ applications:
       register: "POST /register"       # needs a realm with registration: invitation
     # What the forum may do through the application API. Its invitations
     # are valid only at its own register endpoint.
-    capabilities: [invitation.create, invitation.list, invitation.revoke]
+    capabilities: [invitation.create, invitation.list, invitation.revoke,
+                   session.status, session.variables]
+    # A few bytes of state per browser session (language, current
+    # workspace...), forwarded in X-LoginProxy-Session-Data and changed
+    # with an X-LoginProxy-Session-Patch response header. See
+    # docs/PROTOCOL.md, "Session variables".
+    session_variables:
+      enabled: true
+      max_bytes: 4096                  # 256 to 8192; default 4096
 
   other: {}                                # no authentication
 

@@ -18,6 +18,7 @@
 //	GET  /account     password change form; POST /password renders the result
 //	GET  /register    registration form; POST /register renders the result
 //	GET  /profile     the application's own profile, created on first sight
+//	GET  /prefs       the session variables received; POST /prefs sets them
 //
 // Configure the POST endpoints as the application's LoginProxy endpoints
 // (see loginproxy.example.yaml).
@@ -70,6 +71,7 @@ func main() {
 	mux.HandleFunc("POST /password", app.password)
 	mux.HandleFunc("/register", app.register)
 	mux.HandleFunc("GET /profile", app.profile)
+	mux.HandleFunc("/prefs", app.prefs)
 
 	ln, err := listenOn(*listen)
 	if err != nil {
@@ -147,6 +149,7 @@ code{background:#f2f2f2;padding:0 .25em}dt{font-weight:600}</style></head>
 <dt><a href="download?size=10485760">download</a></dt><dd>10 MiB of generated data; supports Range requests.</dd>
 <dt><a href="events?n=5">events</a></dt><dd>Five server-sent events, one per second.</dd>
 <dt><a href="leak">leak</a></dt><dd>Sets reserved response headers that LoginProxy must remove.</dd>
+<dt><a href="prefs">prefs</a></dt><dd>Session variables; <code>POST prefs</code> with form fields sets them.</dd>
 </dl>
 <p>{{if .Authenticated}}<a href="/account">Account</a>
 <form method="post" action="/logout" style="display:inline"><button>Sign out</button></form>

@@ -66,6 +66,8 @@ type app struct {
 	endpoints     map[string]string
 	csrf          *http.CrossOriginProtection
 	accessTokens  bool
+	// varsMax is the session variable limit in bytes; 0 means disabled.
+	varsMax int
 }
 
 // forwardInfo carries what ServeHTTP decided about a request to the Rewrite
@@ -83,6 +85,9 @@ type forwardInfo struct {
 	operation, result, reason, detail string
 	endedSessionID, endedUserID       string
 	invitationID                      string
+
+	app  *app
+	vars varsState
 
 	// Response instructions.
 	setCookie   *http.Cookie
@@ -135,6 +140,9 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 			a.loginRedirect = ac.LoginRedirect
 			a.endpoints = ac.Endpoint
 			a.accessTokens = ac.AccessTokens
+			if ac.SessionVariables.Enabled {
+				a.varsMax = ac.SessionVariables.MaxBytes
+			}
 			if deps.Realms != nil {
 				a.realm, _ = deps.Realms.Get(sc.Realm)
 			}
@@ -219,6 +227,7 @@ func (fi *forwardInfo) apply(h http.Header) {
 	set(protocol.HeaderEndedSessionID, fi.endedSessionID)
 	set(protocol.HeaderEndedUserID, fi.endedUserID)
 	set(protocol.HeaderInvitationID, fi.invitationID)
+	fi.applyVars(h)
 }
 
 func newTransport(rc *config.Route) *http.Transport {
@@ -251,6 +260,11 @@ func newTransport(rc *config.Route) *http.Transport {
 // the client. Headers LoginProxy adds are added here, never earlier:
 // ReverseProxy clears the client header map after forwarding a 1xx.
 func (p *Proxy) modifyResponse(res *http.Response) error {
+	if fi := infoFrom(res.Request.Context()); fi != nil && res.StatusCode != http.StatusSwitchingProtocols {
+		if err := p.applyPatch(res.Request.Context(), res.Header, fi); err != nil {
+			return err
+		}
+	}
 	sanitizeResponseHeaders(res.Header)
 	if n := dropOurSetCookies(res.Header, p.ourCookies); n > 0 {
 		p.log.Warn("downstream tried to set a LoginProxy session cookie; removed", "count", n)
@@ -323,6 +337,11 @@ func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Req
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		var vf *varsFailure
+		if errors.As(err, &vf) {
+			varsFailureResponse(w, r, vf)
+			return
+		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			p.log.Warn("downstream timeout", "route", routeID, "err", err)
@@ -383,7 +402,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read forwarding metadata from the trusted ingress before it is
 	// stripped; Rewrite regenerates it.
 	client, haveClient := p.ingress.clientAddr(r)
-	fi := &forwardInfo{client: client, haveClient: haveClient, proto: forwardedProto(r), host: r.Host}
+	fi := &forwardInfo{client: client, haveClient: haveClient, proto: forwardedProto(r), host: r.Host, app: rt.app}
 
 	// 3. Remove reserved and regenerated headers. The request is shallow
 	// copied so the server's view of it is left intact; ReverseProxy makes
@@ -419,6 +438,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case a.mode != config.AuthNone:
 		if !p.authenticate(w, out, a, fi, cookies) {
+			return
+		}
+		if !p.loadVariables(w, out, a, fi) {
 			return
 		}
 	}

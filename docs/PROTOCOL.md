@@ -5,10 +5,11 @@ covers what an application receives and what it must do. The reasons
 behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0009](adr/0009-authentication-operations.md),
 [ADR 0010](adr/0010-access-tokens-and-service-accounts.md),
-[ADR 0011](adr/0011-registration-and-invitations.md) and
-[ADR 0012](adr/0012-application-api.md).
+[ADR 0011](adr/0011-registration-and-invitations.md),
+[ADR 0012](adr/0012-application-api.md) and
+[ADR 0013](adr/0013-session-variables.md).
 
-Status: Milestone 5. Header names are provisional until version 1.0.
+Status: Milestone 6. Header names are provisional until version 1.0.
 
 ## Trust
 
@@ -229,6 +230,68 @@ application:
 | 429 + `Retry-After` | too many failed attempts from the client address or for the account |
 | 503 | the session or account store is unavailable; never downgraded to anonymous |
 
+## Session variables
+
+An application can keep a few bytes of state with each browser session,
+such as a language, the current workspace or a filter, without a session
+store of its own. Enable it per application:
+
+```yaml
+session_variables: {enabled: true, max_bytes: 4096}   # 256 to 8192
+```
+
+**What you receive.** Every request with a live browser session carries:
+
+| Header | Meaning |
+|---|---|
+| `X-LoginProxy-Session-Data` | your variables: a JSON object, base64url-encoded without padding (`e30` is `{}`) |
+| `X-LoginProxy-Session-Version` | the namespace's version: 0 if never written, then +1 per change |
+
+- Anonymous requests and access-token requests carry neither header. When
+  the version header is absent, you must not send a patch.
+- The namespace belongs to the application. Every route of the
+  application sees it, and no other application does, even with single
+  sign-on.
+
+**Changing them.** Add a merge patch to the response:
+
+```
+X-LoginProxy-Session-Patch: <base64url of {"lang":"fr","draft":null}>
+X-LoginProxy-Session-If-Version: 7          optional
+```
+
+- Keys you name are set. A `null` deletes a key, and keys you leave out
+  are kept.
+- Keys are 1 to 64 characters among `A-Z a-z 0-9 _ . -`. Values are
+  strings, numbers or booleans: no objects, no arrays.
+- The limit applies to the compact JSON of the whole namespace after the
+  patch. Base64 padding is accepted.
+- **Concurrent requests:** patches that touch different keys all apply.
+  For the same key, the last one wins. Send `If-Version` with the version
+  you received to apply a patch only if nothing changed in between.
+- LoginProxy applies the patch before the response leaves, and removes
+  both headers. Patches in trailers or 1xx responses are ignored.
+- A patch on a login or registration response applies to the session
+  that the operation just created.
+
+**If a patch cannot be applied, your response is replaced.** The client
+never sees a page claiming something was saved when it was not:
+
+| Problem | Client receives |
+|---|---|
+| Variables not enabled; no browser session; malformed, nested, duplicated or oversized patch | `502` |
+| `If-Version` stale, or the session ended mid-request | `409` |
+| LoginProxy storage failure | `503` |
+
+The cause is in LoginProxy's log. Values are never logged.
+
+**Lifetime.** Variables end with the session: on logout, revocation or
+expiry. They survive a password change, because the session continues.
+A new login starts with an empty namespace.
+
+Do not store secrets in session variables. Every server of the
+application receives them on every request.
+
 ## Application API
 
 Applications that need to do more than receive requests, such as inviting
@@ -248,6 +311,9 @@ users, call LoginProxy's application API. It is served on a Unix socket
 | `GET /v1/invitations[?inactive=true]` | `invitation.list` | `{"invitations": [...]}` |
 | `GET /v1/invitations/{id}` | `invitation.list` | the invitation, with `user_ids` registered so far |
 | `DELETE /v1/invitations/{id}` | `invitation.revoke` | the revoked invitation |
+| `GET /v1/sessions/{id}` | `session.status` | `{"id", "user_id", "active", "remember", "created_at", "last_seen_at", "expires_at", "absolute_expires_at", "revoked_at"?, "revoke_reason"?}` |
+| `GET /v1/sessions/{id}/variables` | `session.variables` | `{"variables": {…}, "version": n}` |
+| `PATCH /v1/sessions/{id}/variables` `{"patch": {…}, "if_version"?}` | `session.variables` | the new `{"variables", "version"}` |
 
 - Invitations created by an application:
   - are valid only at that application's own registration endpoint
@@ -255,14 +321,25 @@ users, call LoginProxy's application API. It is served on a Unix socket
     (default 1)
   - are capped at 1,000 usable at once per application
 - An application sees only its own invitations.
+- Session endpoints see only sessions of the application's own session
+  scope, and only its own variables. The ID is the `X-Auth-Session-Id`
+  that the application received.
+  - Status works for ended sessions too, so a background job can tell
+    "logged out" from "unknown".
+  - Variables exist only for live sessions.
+  - Patches follow the same rules as the response header.
 - The token is returned once. Deliver it to the invitee yourself, for
   example as a link with the token in the fragment. LoginProxy does not
   send email and never learns who was invited.
 - **Errors:** `{"error": {"code", "reason"?, "message"}}`.
   - `401`: missing, invalid or revoked key.
   - `403 capability_required`: the capability is not granted.
-  - `404`: unknown invitation, including another application's.
+  - `404`: unknown invitation or session, including another
+    application's.
+  - `409 version_conflict`: `if_version` is stale.
   - `422 invalid_invitation_request`: limits exceeded.
+  - `422 invalid_session_variables`: reason `malformed`, `invalid_key`,
+    `invalid_value` or `too_large`.
 
 ```sh
 curl --unix-socket /run/loginproxy/app.sock -H "Authorization: Bearer $KEY" \

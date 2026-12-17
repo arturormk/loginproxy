@@ -358,7 +358,10 @@ func TestSessionsConfigRejects(t *testing.T) {
 		{"capabilities without scope", sessionsBase + "application_api: {socket: /run/app.sock}\napplications: {a: {capabilities: [invitation.list]}}\n", "require a session_scope"},
 		{"capabilities without api", sessionsBase + scope + "applications: {a: {session_scope: s, capabilities: [invitation.list]}}\n", "application_api.socket is not configured"},
 		{"unknown capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [user.delete]}}\n", "unknown capability"},
-		{"planned capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [session.status]}}\n", "not supported yet"},
+		{"variables capability without variables", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [session.variables]}}\n", "requires session_variables.enabled"},
+		{"variables without scope", sessionsBase + "applications: {a: {session_variables: {enabled: true}}}\n", "require a session_scope"},
+		{"variables too large", sessionsBase + scope + "applications: {a: {session_scope: s, session_variables: {enabled: true, max_bytes: 9000}}}\n", "between 256 and 8192"},
+		{"variables size while disabled", sessionsBase + scope + "applications: {a: {session_scope: s, session_variables: {max_bytes: 1024}}}\n", "without enabled"},
 		{"duplicate capability", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [invitation.list, invitation.list]}}\n", "listed twice"},
 		{"create without register", sessionsBase + scope + "application_api: {socket: /run/app.sock}\napplications: {a: {session_scope: s, capabilities: [invitation.create]}}\n", "requires endpoints.register"},
 		{"bad rate limit", sessionsBase + "login_rate_limit: {lockout: 1h, max_lockout: 1m}\napplications: {a: {}}\n", "lockout"},
@@ -395,5 +398,30 @@ routes:
 	}
 	if a := cfg.ApplicationAPI; a.SocketFileMode != 0o660 {
 		t.Errorf("application API %+v", a)
+	}
+}
+
+func TestSessionVariablesConfig(t *testing.T) {
+	cfg, err := Parse([]byte(sessionsBase + `
+application_api: {socket: /run/loginproxy/app.sock}
+session_scopes: {s: {realm: internal}}
+applications:
+  a:
+    session_scope: s
+    session_variables: {enabled: true}
+    capabilities: [session.status, session.variables]
+  b: {session_scope: s, session_variables: {enabled: true, max_bytes: 512}}
+routes:
+  a: {application: a, upstream: "http://127.0.0.1:1"}
+  b: {application: b, upstream: "http://127.0.0.1:1"}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Applications["a"].SessionVariables.MaxBytes; got != DefaultSessionVariableBytes {
+		t.Errorf("default max_bytes %d", got)
+	}
+	if got := cfg.Applications["b"].SessionVariables.MaxBytes; got != 512 {
+		t.Errorf("max_bytes %d", got)
 	}
 }

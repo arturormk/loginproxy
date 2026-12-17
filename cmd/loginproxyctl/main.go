@@ -618,6 +618,9 @@ func configCheck(args []string, e *env) int {
 		if a["capabilities"] != "" {
 			tokens += ", capabilities " + a["capabilities"]
 		}
+		if a["session_variables"] != "0" {
+			tokens += ", session variables (" + a["session_variables"] + " bytes)"
+		}
 		fmt.Fprintf(e.stdout, "  app   %-20s scope %-26s authentication %s%s\n", a["application"], a["session_scope"], a["authentication"], tokens)
 	}
 	if cfg.Sessions.Database != "" {
@@ -674,7 +677,8 @@ func appSummary(cfg *config.Config) []map[string]string {
 		a := cfg.Applications[name]
 		out = append(out, map[string]string{"application": name, "session_scope": a.SessionScope,
 			"authentication": a.Authentication, "access_tokens": strconv.FormatBool(a.AccessTokens),
-			"registration": strconv.FormatBool(a.Endpoints.Register != ""), "capabilities": strings.Join(a.Capabilities, ",")})
+			"registration": strconv.FormatBool(a.Endpoints.Register != ""), "capabilities": strings.Join(a.Capabilities, ","),
+			"session_variables": strconv.Itoa(a.SessionVariables.MaxBytes)})
 	}
 	return out
 }

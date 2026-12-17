@@ -77,6 +77,17 @@ var spec = sqlitedb.Spec{
 		) STRICT;
 		CREATE INDEX application_keys_app ON application_keys (application);
 		`,
+		// 4: session variables (Milestone 6).
+		`
+		CREATE TABLE session_variables (
+			session_id  TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+			application TEXT NOT NULL,
+			data        TEXT NOT NULL,     -- compact JSON object
+			version     INTEGER NOT NULL,
+			updated_at  INTEGER NOT NULL,
+			PRIMARY KEY (session_id, application)
+		) STRICT, WITHOUT ROWID;
+		`,
 	},
 }
 
@@ -338,6 +349,7 @@ func (m *Manager) Revoke(ctx context.Context, id, reason string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNoSession
 	}
+	m.dropVariables(ctx, "id = ?", id)
 	m.log.Info("session revoked", "session_id", id, "reason", reason)
 	return nil
 }
@@ -353,6 +365,7 @@ func (m *Manager) RevokeUser(ctx context.Context, realm, userID, exceptID, reaso
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
+		m.dropVariables(ctx, "realm = ? AND user_id = ?", realm, userID)
 		m.log.Info("user sessions revoked", "realm", realm, "user_id", userID, "count", n, "reason", reason)
 	}
 	return int(n), nil
@@ -417,7 +430,13 @@ func (m *Manager) ActiveCounts(ctx context.Context, realm string) (map[string]in
 // more than retain ago, and returns how many were deleted. Expiry here is
 // the absolute expiry; idle-expired sessions are purged once that passes
 // too, which keeps the query simple and indexable.
+//
+// Session variables are not retained: those of every ended session,
+// including idle-expired ones, are deleted at once (not counted).
 func (m *Manager) Purge(ctx context.Context, retain time.Duration) (int, error) {
+	if _, err := m.dropEndedVariables(ctx); err != nil {
+		return 0, err
+	}
 	cutoff := ms(m.now().Add(-retain))
 	res, err := m.db.ExecContext(ctx,
 		"DELETE FROM sessions WHERE expires_at < ? OR revoked_at < ?", cutoff, cutoff)

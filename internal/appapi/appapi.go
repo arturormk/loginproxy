@@ -15,11 +15,15 @@
 //	GET    /v1/invitations[?inactive=true] invitation.list
 //	GET    /v1/invitations/{id}            invitation.list
 //	DELETE /v1/invitations/{id}            invitation.revoke  -> the revoked invitation
+//	GET    /v1/sessions/{id}               session.status     -> the session's status
+//	GET    /v1/sessions/{id}/variables     session.variables  -> {"variables", "version"}
+//	PATCH  /v1/sessions/{id}/variables     session.variables  {"patch", "if_version"?} -> {"variables", "version"}
 //
 // An application only ever sees the invitations it created itself, and
-// they are valid only at its own registration endpoint. Nothing in this
-// API exposes usernames, credentials, sessions or other applications'
-// data.
+// they are valid only at its own registration endpoint. It sees only
+// sessions of its own session scope, and only its own session variables.
+// Nothing in this API exposes usernames, credentials, session tokens or
+// other applications' data.
 package appapi
 
 import (
@@ -70,6 +74,9 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, apps map[string
 	s.mux.HandleFunc("GET /v1/invitations", s.auth(config.CapInvitationList, s.listInvitations))
 	s.mux.HandleFunc("GET /v1/invitations/{id}", s.auth(config.CapInvitationList, s.getInvitation))
 	s.mux.HandleFunc("DELETE /v1/invitations/{id}", s.auth(config.CapInvitationRevoke, s.revokeInvitation))
+	s.mux.HandleFunc("GET /v1/sessions/{id}", s.auth(config.CapSessionStatus, s.sessionStatus))
+	s.mux.HandleFunc("GET /v1/sessions/{id}/variables", s.auth(config.CapSessionVariables, s.getVariables))
+	s.mux.HandleFunc("PATCH /v1/sessions/{id}/variables", s.auth(config.CapSessionVariables, s.patchVariables))
 	return s
 }
 
