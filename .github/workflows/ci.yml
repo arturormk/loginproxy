@@ -39,4 +39,6 @@ jobs:
     steps:
       - uses: golang/govulncheck-action@v1
         with:
+          # Empty, so that the action reads the version from go.mod.
+          go-version-input: ""
           go-version-file: go.mod
