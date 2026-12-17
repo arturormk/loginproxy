@@ -1,9 +1,10 @@
-# LoginProxy configuration — Milestone 5 schema.
+# LoginProxy configuration.
 #
-# Decoding is strict: unknown keys are rejected. Session variables
-# (BLUEPRINT §30) are added to the schema with Milestone 6.
+# Decoding is strict: unknown keys are rejected.
 #
 # Validate with:  loginproxyctl config check --config loginproxy.example.yaml
+# On the server, as the service user, also check file permissions with:
+#                 loginproxy -check -config /etc/loginproxy/loginproxy.yaml
 
 server:
   # "host:port" for TCP, or "unix:/absolute/path" for a Unix domain socket.
@@ -26,6 +27,25 @@ server:
 logging:
   level: info        # debug, info, warn, error
   format: text       # text or json
+
+# Security events (sign-ins, refusals, administrative changes...) with a
+# fixed vocabulary; see docs/OPERATIONS.md. They never contain passwords,
+# tokens, cookies or usernames.
+# audit:
+#   file: /var/log/loginproxy/audit.log   # JSON lines; default: the log on stderr
+#   client_address: full                  # full, truncated (/24, /48) or none
+
+# Prometheus metrics at /metrics, liveness at /health and readiness (every
+# database answers) at /ready. No authentication: a Unix socket, or a
+# loopback address. Omit to disable.
+# metrics:
+#   listen: "unix:/run/loginproxy/metrics.sock"   # or "127.0.0.1:9464"
+#   socket_mode: "0660"
+
+# Where "loginproxyctl backup create" puts consistent copies of every
+# database. Default: backups/ next to the sessions database.
+# backups:
+#   directory: /var/lib/loginproxy/backups
 
 # Administrative API used by loginproxyctl. Only a Unix socket is supported;
 # its permissions decide who may administer LoginProxy. Omit to disable.

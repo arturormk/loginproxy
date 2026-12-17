@@ -42,6 +42,9 @@ const (
 type Config struct {
 	Server          Server                   `yaml:"server"`
 	Logging         Logging                  `yaml:"logging"`
+	Audit           Audit                    `yaml:"audit"`
+	Metrics         Metrics                  `yaml:"metrics"`
+	Backups         Backups                  `yaml:"backups"`
 	Administration  Administration           `yaml:"administration"`
 	ApplicationAPI  ApplicationAPI           `yaml:"application_api"`
 	PasswordHashing PasswordHashing          `yaml:"password_hashing"`
@@ -168,12 +171,15 @@ func (c *Config) validate() error {
 	var p problems
 	c.Server.validate(&p)
 	c.Logging.validate(&p)
+	c.Audit.validate(&p)
+	c.Metrics.validate(&p)
 	c.Administration.validate(&p)
 	c.ApplicationAPI.validate(&p)
 	c.PasswordHashing.validate(&p)
 	c.validateRealms(&p)
 	c.validateSessions(&p)
 	c.LoginRateLimit.validate(&p)
+	c.Backups.validate(c, &p)
 	if c.ApplicationAPI.Socket != "" && len(c.SessionScopes) == 0 {
 		p.add("application_api.socket: requires session scopes (application keys are kept in the sessions database)")
 	}
