@@ -316,3 +316,15 @@ func (s *Store) counts(ctx context.Context) (total, active int, err error) {
 		"SELECT count(*), coalesce(sum(status = 'active'), 0) FROM users").Scan(&total, &active)
 	return total, active, err
 }
+
+// Spec describes realm databases, for backups and inspection.
+func Spec() sqlitedb.Spec { return realmSpec }
+
+// Ping reads the database header, to check that the database is usable.
+func (r *Realm) Ping(ctx context.Context) error { return sqlitedb.Ping(ctx, r.store.db) }
+
+// Backup writes a consistent copy of the realm database to dest, which
+// must not exist.
+func (r *Realm) Backup(ctx context.Context, dest string) error {
+	return sqlitedb.Backup(ctx, r.store.db, dest)
+}
