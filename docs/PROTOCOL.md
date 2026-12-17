@@ -227,7 +227,7 @@ application:
 | 400 / 413 / 415 | malformed authentication request |
 | 401 / 403 + `WWW-Authenticate: Bearer …` | access token not accepted (see above) |
 | 401 / 302 | anonymous request in `required` mode |
-| 403 | cross-origin request to an authentication endpoint, or with an unsafe method and a session cookie (see below) |
+| 403 | cross-origin request to an authentication endpoint, or with a session cookie and an unsafe method or a protocol upgrade (see below) |
 | 429 + `Retry-After` | too many failed attempts from the client address or for the account |
 | 503 | the session or account store is unavailable; never downgraded to anonymous |
 
@@ -237,7 +237,8 @@ A session cookie is sent by the browser on its own, so LoginProxy makes
 sure that requests it authenticates really come from your pages
 ([ADR 0014](adr/0014-cross-origin-protection-for-sessions.md)). A
 request with a session cookie and a method other than `GET`, `HEAD` or
-`OPTIONS` is refused with `403` when:
+`OPTIONS`, or a protocol upgrade such as a WebSocket handshake, is
+refused with `403` when:
 
 - its `Sec-Fetch-Site` is anything but `same-origin` or `none`, which
   includes `same-site` requests from sibling subdomains; or

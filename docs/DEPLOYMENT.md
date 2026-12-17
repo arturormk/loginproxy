@@ -2,11 +2,9 @@
 
 This guide is for administrators installing LoginProxy on a Linux server,
 in front of one or more applications. For adapting an application, see
-[INTEGRATION.md](INTEGRATION.md).
-
-> LoginProxy is not yet production-ready (BLUEPRINT §37). Audit logging,
-> metrics, backup procedures and the security review are part of
-> Milestone 8.
+[INTEGRATION.md](INTEGRATION.md). Running it afterwards (audit records,
+metrics, backups, upgrades) is in [OPERATIONS.md](OPERATIONS.md), and the
+security model it relies on in [SECURITY.md](SECURITY.md).
 
 ## The arrangement
 
@@ -62,21 +60,31 @@ install -m 0640 -o root -g loginproxy loginproxy.example.yaml /etc/loginproxy/lo
 install -m 0644 deploy/systemd/loginproxy.service /etc/systemd/system/
 install -m 0644 deploy/nginx/loginproxy-common.conf /etc/nginx/snippets/
 install -m 0644 deploy/nginx/loginproxy.conf /etc/nginx/conf.d/
+install -m 0644 deploy/logrotate/loginproxy /etc/logrotate.d/   # with audit.file
 ```
 
 Edit the configuration, then validate it before starting:
 
 ```sh
-loginproxyctl config check --config /etc/loginproxy/loginproxy.yaml
+sudo -u loginproxy loginproxy -check -config /etc/loginproxy/loginproxy.yaml
 systemctl daemon-reload
 systemctl enable --now loginproxy
 nginx -t && systemctl reload nginx
 ```
 
-The unit runs `loginproxy -check` before starting, so a broken configuration
-never starts. A restart stops the running process first, though: run
-`loginproxyctl config check` before every restart. Missing realm and
+`loginproxy -check` validates the configuration, prints warnings about
+settings that are valid but risky, and refuses unsafe file permissions:
+a configuration file everyone can write, or a directory on the way to a
+database that everyone can write to
+([ADR 0019](adr/0019-configuration-and-file-hardening.md)). LoginProxy
+also refuses to run as root. The unit runs the check before starting, so
+a broken configuration never starts. A restart stops the running process
+first, though: run the check before every restart. Missing realm and
 session databases are created at start-up, with mode 0600.
+
+The unit is `Type=notify`: `systemctl start` returns when LoginProxy is
+serving, and its watchdog restarts LoginProxy if its databases stop
+answering.
 
 ## Hosts, cookies and single sign-on
 
@@ -158,32 +166,52 @@ The administrative socket is mode 0600 and owned by `loginproxy`: run
 | `/var/lib/loginproxy/realms/*.sqlite` | accounts, password hashes, invitations | every account in the realm is gone |
 | `/var/lib/loginproxy/sessions.sqlite` | session and token hashes, application keys | everyone signs in again; tokens and keys must be reissued |
 
-Both are SQLite databases in WAL mode. Copy them with `sqlite3 FILE ".backup
-DEST"` while LoginProxy runs, never with `cp`. Backups contain password
-hashes: store them like the originals. Restoring a realm restores accounts
-deleted since the backup, and their UUIDs. Documented backup and migration
-procedures are part of Milestone 8.
+Both are SQLite databases in WAL mode: never copy them with `cp` while
+LoginProxy runs. Back them up with the running server:
 
-## Logs
+```sh
+sudo -u loginproxy loginproxyctl backup create --keep 14
+```
+
+It writes a verified copy of every database, with a manifest of
+checksums, under `/var/lib/loginproxy/backups`. Run it from a daily timer
+and copy the result off the machine; [OPERATIONS.md](OPERATIONS.md#backups)
+has the timer, the restore procedure and the upgrade procedure. Backups
+contain password hashes: store them like the originals.
+
+## Logs, audit records and metrics
 
 LoginProxy logs to stderr, captured by the journal (`journalctl -u
-loginproxy`). Set `logging.format: json` for machine processing. Worth
-watching:
+loginproxy`). Set `logging.format: json` for machine processing.
 
-- `login failed` and `authentication attempt refused by rate limit`:
-  password guessing.
-- `cross-origin session request rejected`: an attack, or an application
-  page on another origin that needs `trusted_origins`.
-- `access token used outside its scope`: a misconfigured agent, or a leaked
-  token.
-- `refused request from untrusted peer`: something other than NGINX is
-  connecting.
+Security events (sign-ins, failures, refusals, administrative changes)
+are audit records with a fixed vocabulary, listed in
+[OPERATIONS.md](OPERATIONS.md#audit-events). To keep them apart from the
+journal, with their own retention:
+
+```yaml
+audit:
+  file: /var/log/loginproxy/audit.log   # the unit creates /var/log/loginproxy
+  client_address: full                  # or truncated, none
+```
+
+and install the logrotate file above. NGINX passes its `$request_id`
+(deploy/nginx/), so audit records match NGINX's access log.
+
+For monitoring, `metrics.listen` serves Prometheus metrics and `/ready`
+on a private socket:
+
+```yaml
+metrics:
+  listen: "unix:/run/loginproxy/metrics.sock"
+```
 
 Usernames, passwords, cookies and tokens are never logged.
 
 ## Before going live
 
-- [ ] `loginproxyctl config check` passes, with no `secure: false`.
+- [ ] `loginproxy -check` passes as the service user, with no warnings
+      you have not decided to accept.
 - [ ] Only NGINX can connect to LoginProxy, and only LoginProxy can connect
       to each application (check the socket modes, directory modes and
       group memberships, or `trusted_ingress`).
@@ -194,7 +222,10 @@ Usernames, passwords, cookies and tokens are never logged.
 - [ ] Realms match the groups of people who should have access.
 - [ ] Every access token is limited to the applications it needs, and
       expires.
-- [ ] `/var/lib/loginproxy` is backed up with `.backup`.
+- [ ] `loginproxyctl backup create` runs daily, its backups are copied off
+      the machine, and a restore has been rehearsed.
+- [ ] Audit records are kept for the period you have decided, and failed
+      sign-ins and `/ready` are monitored.
 - [ ] `examples/deployment/check.sh` passes with the binaries you are
       deploying.
 - [ ] Backends the applications use (VaultDB, databases) are reachable

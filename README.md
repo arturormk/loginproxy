@@ -8,10 +8,14 @@ or session credentials.
 See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
 do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for installing and running it, and
-[docs/adr/](docs/adr/) for the decisions made during implementation.
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for installing it,
+[docs/OPERATIONS.md](docs/OPERATIONS.md) for running it,
+[docs/SECURITY.md](docs/SECURITY.md) for its security model and review,
+[docs/TESTING.md](docs/TESTING.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
+for how it is tested and measured, and [docs/adr/](docs/adr/) for the
+decisions made during implementation.
 
-> **Status: Milestone 7 (real-world integration).**
+> **Status: Milestone 8 (version 1.0 readiness).**
 > The following work:
 >
 > - routing, trusted ingress, header sanitisation and streaming proxying
@@ -28,12 +32,18 @@ do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
 >   by response patches; session status and variables through the
 >   application API
 > - administration through `loginproxyctl`
-> - cross-origin protection for every session-authenticated write
+> - cross-origin protection for every session-authenticated write and
+>   WebSocket
 > - integration and deployment guides, with an end-to-end check in
 >   `examples/deployment/check.sh`
+> - an audit log of security events, Prometheus metrics, health and
+>   readiness checks, and systemd notify and watchdog support
+> - verified online backups, documented restoration and migrations
+> - refusal of unsafe file permissions and warnings for risky settings
+> - a security review, fuzz tests and performance measurements
 >
-> Open registration and anonymous sessions are not supported. Not for
-> production use.
+> Open registration and anonymous sessions are not supported. LoginProxy
+> has had no independent security audit.
 
 ## Layout
 
@@ -43,23 +53,28 @@ do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
 | `cmd/loginproxyctl` | administration CLI |
 | `internal/admin` | administrative API (Unix socket) and its client |
 | `internal/appapi` | application API (Unix socket, application keys, capabilities) |
+| `internal/audit` | audit records and the audit log file |
 | `internal/authreq` | strict parsing of authentication request bodies |
+| `internal/backup` | backup sets: creation, manifest, listing, pruning, verification |
 | `internal/config` | strict YAML loading and validation |
 | `internal/ids` | UUID generation and validation |
 | `internal/jsonapi` | strict JSON handling shared by the local APIs |
+| `internal/metrics` | Prometheus text metrics, health and readiness endpoints |
 | `internal/password` | Argon2id hashing, normalisation, password policy |
 | `internal/protocol` | reserved header namespace and protocol header names |
 | `internal/proxy` | ingress checks, routing, sanitisation, sessions, authentication operations, proxying |
 | `internal/ratelimit` | in-memory failed-attempt limiter |
 | `internal/realm` | realm databases, accounts, authentication, invitations, registration |
+| `internal/sdnotify` | systemd readiness and watchdog notifications |
 | `internal/secret` | generation and hashing of bearer secrets |
 | `internal/session` | session database, access tokens, application keys, expiry, revocation |
-| `internal/sqlitedb` | shared SQLite opening, file safety and migrations |
+| `internal/sqlitedb` | shared SQLite opening, file safety, migrations, backup and inspection |
 | `internal/unixsock` | private Unix socket listeners, peer credentials |
 | `examples/refapp` | reference downstream application (development only) |
 | `examples/deployment` | one application behind LoginProxy: configuration, systemd and an end-to-end check |
 | `deploy/nginx` | example NGINX configuration |
 | `deploy/systemd` | hardened systemd unit |
+| `deploy/logrotate` | rotation of the audit log file |
 | `loginproxy.example.yaml` | annotated configuration |
 
 ## Build and test
@@ -68,6 +83,9 @@ do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
 make check   # gofmt, go vet, go test (Go 1.27+)
 make race    # tests with the race detector
 make build   # bin/loginproxy, bin/loginproxyctl, bin/refapp
+make e2e     # the end-to-end check with the built binaries
+make fuzz    # each fuzzer for FUZZTIME (default 30s)
+make bench   # the benchmarks of docs/PERFORMANCE.md
 ```
 
 ## Try it

@@ -16,7 +16,7 @@ everything else.
 | stores usernames, passwords or password hashes | keeps accounts in its realm databases |
 | renders login logic, sets or checks auth cookies | performs login, logout and password changes, and owns the session cookie |
 | validates API keys for people and agents | checks its own access tokens (`lpt1_…`) |
-| guards forms against cross-site requests made with the session | refuses them by default ([ADR 0014](adr/0014-cross-origin-protection-for-sessions.md)) |
+| guards forms and WebSockets against cross-site requests made with the session | refuses them by default ([ADR 0014](adr/0014-cross-origin-protection-for-sessions.md)) |
 | implements expiry, "remember me" or revocation | enforces them, and `loginproxyctl` revokes |
 
 It still owns its user interface (including the sign-in form), its own

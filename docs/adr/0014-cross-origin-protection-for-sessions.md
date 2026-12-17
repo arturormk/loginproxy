@@ -1,6 +1,6 @@
 # ADR 0014 — Cross-origin protection for session-authenticated requests
 
-- Status: accepted
+- Status: accepted, amended by Milestone 8 (protocol upgrades)
 - Date: 2026-12-17
 
 ## Context
@@ -97,3 +97,19 @@ should list those origins in `trusted_origins`.
   missing `trusted_origins` entry.
 - ADR 0009's statement that "ordinary application routes are left to the
   application" no longer holds for session-authenticated requests.
+
+## Amendment: protocol upgrades (Milestone 8)
+
+The security review of Milestone 8 (docs/SECURITY.md) found that a
+WebSocket handshake passed the check: it is a `GET`, and
+`CrossOriginProtection` lets safe methods through. A WebSocket is not a
+safe request. It opens a two-way channel with the user's authority, and
+a page on a sibling subdomain receives the `SameSite=Lax` cookie for it
+(cross-site WebSocket hijacking).
+
+A session-authenticated request with an `Upgrade` header is therefore
+checked as if its method were unsafe, with the same rules and the same
+`trusted_origins`. Browsers always send `Origin` on WebSocket handshakes,
+and current ones send `Sec-Fetch-Site`. Upgrades with an access token, or
+without a session, are not checked, as above. Refusals are audited as
+`request.cross_origin` with an `upgrade` attribute.
