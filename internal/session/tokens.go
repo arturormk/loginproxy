@@ -150,6 +150,9 @@ func (m *Manager) scanToken(row interface{ Scan(...any) error }) (AccessToken, e
 	}
 	t.CreatedAt = fromMS(created)
 	t.ExpiresAt, t.LastUsedAt, t.RevokedAt = nullMS(exp), nullMS(used), nullMS(revoked)
+	if p, ok := m.pending(touchToken, t.ID); ok && (t.LastUsedAt == nil || p.After(*t.LastUsedAt)) {
+		t.LastUsedAt = &p
+	}
 	t.RevokeReason = reason.String
 	pol, ok := m.policies[t.Scope]
 	t.Active = ok && pol.Realm == t.Realm && t.RevokedAt == nil &&
@@ -194,10 +197,7 @@ func (m *Manager) ValidateToken(ctx context.Context, token string) (AccessToken,
 	}
 	now := m.now()
 	if t.LastUsedAt == nil || now.Sub(*t.LastUsedAt) >= m.touchEvery {
-		if _, err := m.db.ExecContext(ctx,
-			"UPDATE access_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL", ms(now), t.ID); err != nil {
-			return AccessToken{}, err
-		}
+		m.touch(touchToken, t.ID, now)
 		t.LastUsedAt = &now
 	}
 	return t, nil

@@ -12,10 +12,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// MaxConns bounds the connections to each database. Readers beyond it
+// wait for a connection; SQLite allows one writer at a time anyway.
+const MaxConns = 16
 
 // Spec describes a kind of database.
 type Spec struct {
@@ -64,6 +69,13 @@ func Open(ctx context.Context, path string, spec Spec) (db *sql.DB, created bool
 	if err != nil {
 		return nil, false, err
 	}
+	// database/sql keeps two idle connections by default. Under concurrent
+	// requests every other query then opened a new SQLite connection,
+	// which reparses the schema: half the CPU of session validation
+	// (docs/PERFORMANCE.md). Keep a bounded pool open instead.
+	db.SetMaxOpenConns(MaxConns)
+	db.SetMaxIdleConns(MaxConns)
+	db.SetConnMaxIdleTime(10 * time.Minute)
 	if err := migrate(ctx, db, spec); err != nil {
 		db.Close()
 		return nil, false, fmt.Errorf("%s: %w", path, err)

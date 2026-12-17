@@ -155,8 +155,10 @@ type Manager struct {
 	policies map[string]Policy
 	log      *slog.Logger
 
-	// touchEvery limits last-seen writes to one per session per interval.
+	// touchEvery limits last-seen updates to one per session per
+	// interval; touch.go batches their writes.
 	touchEvery time.Duration
+	t          *touches
 	now        func() time.Time
 }
 
@@ -169,17 +171,30 @@ func Open(ctx context.Context, path string, policies map[string]Policy, logger *
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Manager{
+	m := &Manager{
 		db:         db,
 		policies:   policies,
 		log:        logger.With("component", "sessions"),
 		touchEvery: time.Minute,
+		t:          newTouches(),
 		now:        func() time.Time { return time.Now().UTC() },
-	}, created, nil
+	}
+	go m.runFlusher(defaultFlushEvery)
+	return m, created, nil
 }
 
-// Close closes the database.
-func (m *Manager) Close() error { return m.db.Close() }
+// Close writes pending last-use times and closes the database. Closing
+// again does nothing.
+func (m *Manager) Close() error {
+	m.t.closeOnce.Do(func() {
+		close(m.t.stop)
+		<-m.t.done
+		if err := m.FlushTouches(context.Background()); err != nil {
+			m.log.Error("writing last-use times failed at close", "err", err)
+		}
+	})
+	return m.db.Close()
+}
 
 // Policy returns the policy of a scope.
 func (m *Manager) Policy(scope string) (Policy, bool) {
@@ -248,6 +263,9 @@ func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
 		s.RevokedAt = &t
 	}
 	s.RevokeReason = reason.String
+	if p, ok := m.pending(touchSession, s.ID); ok && p.After(s.LastSeenAt) {
+		s.LastSeenAt = p
+	}
 	m.evaluate(&s)
 	return s, nil
 }
@@ -303,10 +321,7 @@ func (m *Manager) Validate(ctx context.Context, scope, token string) (Session, e
 	}
 	now := m.now()
 	if now.Sub(s.LastSeenAt) >= m.touchEvery {
-		if _, err := m.db.ExecContext(ctx,
-			"UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL", ms(now), s.ID); err != nil {
-			return Session{}, err
-		}
+		m.touch(touchSession, s.ID, now)
 		s.LastSeenAt = now
 		m.evaluate(&s)
 	}
@@ -434,6 +449,10 @@ func (m *Manager) ActiveCounts(ctx context.Context, realm string) (map[string]in
 // Session variables are not retained: those of every ended session,
 // including idle-expired ones, are deleted at once (not counted).
 func (m *Manager) Purge(ctx context.Context, retain time.Duration) (int, error) {
+	// Idle expiry is judged from the stored last-seen times.
+	if err := m.FlushTouches(ctx); err != nil {
+		return 0, err
+	}
 	if _, err := m.dropEndedVariables(ctx); err != nil {
 		return 0, err
 	}

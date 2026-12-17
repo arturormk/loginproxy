@@ -58,7 +58,7 @@ func (m *Manager) CreateAppKey(ctx context.Context, app, name string) (AppKey, s
 
 const appKeyColumns = `id, application, name, created_at, last_used_at, revoked_at, revoke_reason`
 
-func scanAppKey(row interface{ Scan(...any) error }) (AppKey, error) {
+func (m *Manager) scanAppKey(row interface{ Scan(...any) error }) (AppKey, error) {
 	var (
 		k             AppKey
 		created       int64
@@ -74,6 +74,9 @@ func scanAppKey(row interface{ Scan(...any) error }) (AppKey, error) {
 	}
 	k.CreatedAt = fromMS(created)
 	k.LastUsedAt, k.RevokedAt = nullMS(used), nullMS(revoked)
+	if p, ok := m.pending(touchKey, k.ID); ok && (k.LastUsedAt == nil || p.After(*k.LastUsedAt)) {
+		k.LastUsedAt = &p
+	}
 	k.RevokeReason = reason.String
 	k.Active = k.RevokedAt == nil
 	return k, nil
@@ -84,7 +87,7 @@ func (m *Manager) AppKey(ctx context.Context, id string) (AppKey, error) {
 	if _, err := ids.ParseUUID(id); err != nil {
 		return AppKey{}, ErrNoAppKey
 	}
-	return scanAppKey(m.db.QueryRowContext(ctx, "SELECT "+appKeyColumns+" FROM application_keys WHERE id = ?", id))
+	return m.scanAppKey(m.db.QueryRowContext(ctx, "SELECT "+appKeyColumns+" FROM application_keys WHERE id = ?", id))
 }
 
 // ValidateAppKey returns the live key a secret designates and records its
@@ -94,7 +97,7 @@ func (m *Manager) ValidateAppKey(ctx context.Context, key string) (AppKey, error
 	if !ok {
 		return AppKey{}, ErrNoAppKey
 	}
-	k, err := scanAppKey(m.db.QueryRowContext(ctx, "SELECT "+appKeyColumns+" FROM application_keys WHERE key_hash = ?", hash))
+	k, err := m.scanAppKey(m.db.QueryRowContext(ctx, "SELECT "+appKeyColumns+" FROM application_keys WHERE key_hash = ?", hash))
 	if err != nil {
 		return AppKey{}, err
 	}
@@ -103,10 +106,7 @@ func (m *Manager) ValidateAppKey(ctx context.Context, key string) (AppKey, error
 	}
 	now := m.now()
 	if k.LastUsedAt == nil || now.Sub(*k.LastUsedAt) >= m.touchEvery {
-		if _, err := m.db.ExecContext(ctx,
-			"UPDATE application_keys SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL", ms(now), k.ID); err != nil {
-			return AppKey{}, err
-		}
+		m.touch(touchKey, k.ID, now)
 		k.LastUsedAt = &now
 	}
 	return k, nil
@@ -149,7 +149,7 @@ func (m *Manager) AppKeys(ctx context.Context, app string, inactive bool) ([]App
 	defer rows.Close()
 	out := []AppKey{}
 	for rows.Next() {
-		k, err := scanAppKey(rows)
+		k, err := m.scanAppKey(rows)
 		if err != nil {
 			return nil, err
 		}
