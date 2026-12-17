@@ -118,9 +118,15 @@ The expected deployment architecture is:
         |
     LoginProxy
         |
-        +-------------------+-------------------+
-        |                   |                   |
-      VaultDB            Sideband           Wherzdat
+        +-------------------+
+        |                   |
+     Sideband           Wherzdat
+        |
+        | VaultDB's own token
+        |
+     VaultDB
+
+Applications may rely on backend services of their own. VaultDB, for example, serves an Obsidian vault to the trusted local services that use it, such as Sideband. It has no web interface and no user authentication, and it is never placed behind LoginProxy: the applications using it supply the web interface, the middleware and the integration with LoginProxy.
 
 NGINX is responsible for:
 
@@ -206,7 +212,7 @@ A route contains information such as:
 
 Several routes may belong to the same application.
 
-For example, VaultDB could eventually expose separate servers for its API, media delivery and search facilities, while remaining a single logical application.
+For example, an application could eventually expose separate servers for its API, media delivery and search facilities, while remaining a single logical application.
 
 ### 6.2. Applications
 
@@ -269,12 +275,12 @@ For example:
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $remote_addr;
 
-        proxy_set_header X-Gateway-Route vaultdb;
+        proxy_set_header X-Gateway-Route sideband;
 
         proxy_pass http://127.0.0.1:9000;
     }
 
-LoginProxy resolves the `vaultdb` route identifier using its own configuration.
+LoginProxy resolves the `sideband` route identifier using its own configuration.
 
 Route identifiers are preferred over destination ports or URLs supplied through HTTP headers.
 
@@ -693,7 +699,7 @@ Applications sharing an authentication realm may participate in common authentic
 
 This shall allow, for example:
 
-- Authentication in Sideband to establish an identity recognised by VaultDB.
+- Authentication in Sideband to establish an identity recognised by another application in the same scope.
 - Several downstream servers implementing one application to recognise the same session.
 - Related applications to share authentication without sharing their application data.
 
@@ -1049,7 +1055,7 @@ An example capability configuration is:
           - invitation.revoke
           - session.status
 
-      vaultdb:
+      notes:
         realm: internal
         capabilities:
           - session.status
@@ -1170,7 +1176,7 @@ An illustrative configuration follows:
         remember_me: 14d
 
     applications:
-      vaultdb:
+      notes:
         realm: internal
         session_scope: internal
         authentication: optional
@@ -1209,12 +1215,12 @@ An illustrative configuration follows:
           register: "POST /register"
 
     routes:
-      vaultdb-api:
-        application: vaultdb
+      notes-api:
+        application: notes
         upstream: "http://127.0.0.1:8081"
 
-      vaultdb-media:
-        application: vaultdb
+      notes-media:
+        application: notes
         upstream: "http://127.0.0.1:8082"
 
       sideband:
@@ -1239,7 +1245,7 @@ Configuration defaults should favour secure deployments.
 
 LoginProxy must be suitable for applications transmitting large binary files and continuous streams.
 
-This requirement is particularly relevant to VaultDB, which may serve videos and other arbitrary files contained in an Obsidian vault.
+This requirement is particularly relevant to applications built on VaultDB, such as Sideband, which may serve videos and other arbitrary files contained in an Obsidian vault.
 
 LoginProxy shall not buffer complete ordinary request or response bodies in memory.
 
@@ -1487,9 +1493,9 @@ This reference application may provide:
 
 The reference application shall not become a dependency of LoginProxy.
 
-Once the initial architecture has been validated, VaultDB and Sideband should serve as real-world integration targets.
+Once the initial architecture has been validated, Sideband, with VaultDB as its backend, should serve as the real-world integration target. VaultDB itself is never placed behind LoginProxy (§4).
 
-VaultDB will be particularly useful for validating transparent binary file handling and programmatic authentication.
+Vault files served through Sideband will be particularly useful for validating transparent binary file handling, and agents using Sideband for validating programmatic authentication.
 
 Sideband will be particularly useful for testing registration, invitations, application profiles, session variables and authentication of both humans and AI agents.
 
@@ -1562,7 +1568,7 @@ Development findings should be documented, particularly where empirical results 
 
 ### Milestone 7 — Real-world integration
 
-- VaultDB integration.
+- Integration of applications using VaultDB as their backend (VaultDB itself stays private to them).
 - Sideband integration.
 - Human and AI agent authentication.
 - Large binary file handling.
