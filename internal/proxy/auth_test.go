@@ -672,6 +672,18 @@ func TestCrossOriginSessionRequests(t *testing.T) {
 		{"cross-site POST, anonymous", "app", "POST", map[string]string{"Sec-Fetch-Site": "cross-site"}, 200},
 		{"cross-site POST with token", "api", "POST", with(bearer(secret), "Sec-Fetch-Site", "cross-site"), 200},
 		{"cross-site POST, endpoints only", "legacy", "POST", with(session, "Sec-Fetch-Site", "cross-site"), 200},
+		{"cross-site WebSocket with session", "app", "GET", with(session, "Connection", "Upgrade", "Upgrade", "websocket",
+			"Sec-Fetch-Site", "cross-site", "Origin", "https://evil.example"), 403},
+		{"same-site sibling WebSocket with session", "app", "GET", with(session, "Connection", "Upgrade", "Upgrade", "websocket",
+			"Sec-Fetch-Site", "same-site", "Origin", "https://sibling.example"), 403},
+		{"WebSocket with session, Origin only", "app", "GET", with(session, "Connection", "Upgrade", "Upgrade", "websocket",
+			"Origin", "https://evil.example"), 403},
+		{"same-origin WebSocket with session", "app", "GET", with(session, "Connection", "Upgrade", "Upgrade", "websocket",
+			"Sec-Fetch-Site", "same-origin", "Origin", e.srv.URL), 200},
+		{"cross-site WebSocket with token", "api", "GET", with(bearer(secret), "Connection", "Upgrade", "Upgrade", "websocket",
+			"Sec-Fetch-Site", "cross-site", "Origin", "https://sibling.example"), 200},
+		{"cross-site WebSocket, anonymous", "app", "GET", map[string]string{"Connection": "Upgrade", "Upgrade": "websocket",
+			"Sec-Fetch-Site": "cross-site"}, 200},
 	}
 	for _, c := range cases {
 		before := e.downstreamHits()

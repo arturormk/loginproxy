@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1.
 LDFLAGS := -s -w -X loginproxy/internal/version.Version=$(VERSION)
 GOFLAGS := -trimpath
 
-.PHONY: all build test race vet fmt check run-demo clean
+.PHONY: all build test race vet fmt check e2e fuzz bench clean
 
 all: check build
 
@@ -24,6 +24,24 @@ fmt:
 	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 check: fmt vet test
+
+# End-to-end check with the built binaries (docs/TESTING.md).
+e2e: build
+	examples/deployment/check.sh
+
+# Each fuzzer for FUZZTIME (docs/TESTING.md).
+FUZZTIME ?= 30s
+fuzz:
+	go test ./internal/authreq -run '^$$' -fuzz '^FuzzCredentialRemoval$$' -fuzztime $(FUZZTIME)
+	go test ./internal/proxy -run '^$$' -fuzz '^FuzzRequestSanitisation$$' -fuzztime $(FUZZTIME)
+	go test ./internal/proxy -run '^$$' -fuzz '^FuzzPathPrefixEscape$$' -fuzztime $(FUZZTIME)
+	go test ./internal/proxy -run '^$$' -fuzz '^FuzzCookieStripping$$' -fuzztime $(FUZZTIME)
+	go test ./internal/session -run '^$$' -fuzz '^FuzzParsePatch$$' -fuzztime $(FUZZTIME)
+	go test ./internal/config -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME)
+
+# Benchmarks of docs/PERFORMANCE.md.
+bench:
+	go test ./internal/proxy ./internal/session ./internal/realm -run '^$$' -bench . -benchmem
 
 clean:
 	rm -rf bin

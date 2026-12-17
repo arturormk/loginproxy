@@ -68,11 +68,11 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 	}
 	if sess != nil {
 		// A session cookie is ambient authority: a page on another site
-		// could make the browser send it. Unsafe methods must therefore
-		// come from the application's own origin (ADR 0014). Non-browser
-		// clients pass.
+		// could make the browser send it. Unsafe methods and protocol
+		// upgrades must therefore come from the application's own origin
+		// (ADR 0014). Non-browser clients pass.
 		if a.csrfSessions {
-			if err := a.csrf.Check(r); err != nil {
+			if err := checkSessionOrigin(a.csrf, r); err != nil {
 				p.crossOrigin(r, fi, "")
 				httpErrorMsg(w, http.StatusForbidden, "cross-origin request rejected")
 				return false
@@ -86,6 +86,22 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 		return false
 	}
 	return true
+}
+
+// checkSessionOrigin applies the cross-origin check to a request a session
+// cookie authenticates. CrossOriginProtection lets GET, HEAD and OPTIONS
+// through, but a WebSocket handshake is a GET that opens a two-way channel
+// with the user's authority: a page on a sibling subdomain, which counts as
+// same-site and so receives SameSite=Lax cookies, could otherwise drive it
+// (cross-site WebSocket hijacking). Upgrades are checked as unsafe
+// requests; browsers always send Origin with them.
+func checkSessionOrigin(c *http.CrossOriginProtection, r *http.Request) error {
+	if r.Header.Get("Upgrade") != "" {
+		u := *r
+		u.Method = http.MethodPost
+		return c.Check(&u)
+	}
+	return c.Check(r)
 }
 
 // resolve validates a session token and confirms that its account still
