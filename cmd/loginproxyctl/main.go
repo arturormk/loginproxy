@@ -75,6 +75,12 @@ commands:
                                            key is printed on stdout, once
   app key list [APP] [--all]
   app key revoke ID
+  backup create [--keep N]                 back up every database into the
+                                           server's backup directory; --keep N
+                                           then deletes all but the newest N
+  backup list                              list backups
+  backup verify DIR                        check a backup's files, checksums,
+                                           integrity and schema versions (offline)
   config check [--config PATH]             validate a configuration file
   version                                  print the version
 
@@ -171,6 +177,12 @@ func run(ctx context.Context, args []string, e *env) int {
 		err = invitationCmd(ctx, rest[0], rest[1:], e)
 	case "app":
 		err = appCmd(ctx, rest, e)
+	case "backup":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = backupCmd(ctx, rest[0], rest[1:], e)
 	default:
 		err = errUsage
 	}
@@ -582,6 +594,7 @@ func configCheck(args []string, e *env) int {
 			out["realms"] = sortedRealms(cfg)
 			out["session_scopes"] = scopeSummary(cfg)
 			out["applications"] = appSummary(cfg)
+			out["warnings"] = append([]string{}, cfg.Warnings()...)
 		}
 		_ = printJSON(e.stdout, out)
 		if err != nil {
@@ -625,6 +638,11 @@ func configCheck(args []string, e *env) int {
 	}
 	if cfg.Sessions.Database != "" {
 		fmt.Fprintf(e.stdout, "  sessions database %s\n", cfg.Sessions.Database)
+	}
+	// Permissions are checked by "loginproxy -check", which runs as the
+	// service user on the server.
+	for _, w := range cfg.Warnings() {
+		fmt.Fprintln(e.stderr, "warning:", w)
 	}
 	if cfg.Administration.Socket != "" {
 		fmt.Fprintf(e.stdout, "  administration socket %s\n", cfg.Administration.Socket)

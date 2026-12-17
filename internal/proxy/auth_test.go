@@ -14,7 +14,9 @@ import (
 	"sync"
 	"testing"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
+	"loginproxy/internal/metrics"
 	"loginproxy/internal/password"
 	"loginproxy/internal/protocol"
 	"loginproxy/internal/realm"
@@ -32,13 +34,18 @@ type echo struct {
 }
 
 type authEnv struct {
-	t        *testing.T
+	t        testing.TB
+	upstream string // the downstream server's URL
 	srv      *httptest.Server
 	realm    *realm.Realm
 	sessions *session.Manager
 	logs     *syncBuf
-	hits     *int
-	mu       *sync.Mutex
+	// audit holds only the audit records, in text form; they are also
+	// in logs.
+	audit   *syncBuf
+	metrics *metrics.Registry
+	hits    *int
+	mu      *sync.Mutex
 	// downstream behaviour overrides
 	status    int
 	setCookie []string
@@ -114,11 +121,11 @@ routes:
   vars2: {application: vars, upstream: %[2]q}
 `
 
-func newAuthEnv(t *testing.T) *authEnv { return newAuthEnvWith(t, nil) }
+func newAuthEnv(t testing.TB) *authEnv { return newAuthEnvWith(t, nil) }
 
 // newAuthEnvWith is newAuthEnv with a custom downstream handler; nil means
 // the default one that echoes its view of the request as JSON.
-func newAuthEnvWith(t *testing.T, downstream http.Handler) *authEnv {
+func newAuthEnvWith(t testing.TB, downstream http.Handler) *authEnv {
 	t.Helper()
 	e := &authEnv{t: t, hits: new(int), mu: &sync.Mutex{}, status: 200, logs: &syncBuf{}}
 	ds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +157,7 @@ func newAuthEnvWith(t *testing.T, downstream http.Handler) *authEnv {
 		json.NewEncoder(w).Encode(ec)
 	}))
 	t.Cleanup(ds.Close)
+	e.upstream = ds.URL
 
 	dir := t.TempDir()
 	cfg, err := config.Parse([]byte(fmt.Sprintf(authConfig, dir, ds.URL)))
@@ -174,7 +182,10 @@ func newAuthEnvWith(t *testing.T, downstream http.Handler) *authEnv {
 	}
 	t.Cleanup(func() { e.sessions.Close(); e.realm.Close() })
 
-	h := New(cfg, Deps{Realms: realm.NewManager(e.realm), Sessions: e.sessions, Logger: logger})
+	e.metrics = metrics.NewRegistry()
+	e.audit = &syncBuf{}
+	h := New(cfg, Deps{Realms: realm.NewManager(e.realm), Sessions: e.sessions, Logger: logger,
+		Audit: audit.New(io.MultiWriter(e.logs, e.audit), false, audit.ClientFull).CountInto(e.metrics), Metrics: e.metrics})
 	e.srv = httptest.NewServer(h)
 	t.Cleanup(e.srv.Close)
 	return e
@@ -377,7 +388,7 @@ func TestLoginFailure(t *testing.T) {
 	if strings.Contains(logs, "wrong-password") || strings.Contains(logs, "example-password") || strings.Contains(logs, "nobody") {
 		t.Errorf("credentials in logs:\n%s", logs)
 	}
-	if !strings.Contains(logs, "reason=unknown_user") || !strings.Contains(logs, "reason=wrong_password") {
+	if !strings.Contains(logs, "detail=unknown_user") || !strings.Contains(logs, "detail=wrong_password") {
 		t.Errorf("failure reasons not audited:\n%s", logs)
 	}
 }

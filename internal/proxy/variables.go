@@ -34,7 +34,7 @@ func (p *Proxy) loadVariables(w http.ResponseWriter, r *http.Request, a *app, fi
 	}
 	v, ver, err := p.sessions.Variables(r.Context(), fi.sessionID, a.name)
 	if err != nil {
-		p.log.Error("loading session variables failed", "app", a.name, "session_id", fi.sessionID, "err", err)
+		p.failure(r, fi, "load session variables", err)
 		httpError(w, http.StatusServiceUnavailable)
 		return false
 	}

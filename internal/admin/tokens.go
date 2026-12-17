@@ -10,7 +10,6 @@ import (
 	"loginproxy/internal/ids"
 	"loginproxy/internal/realm"
 	"loginproxy/internal/session"
-	"loginproxy/internal/unixsock"
 )
 
 // DefaultTokenLifetime applies when a token request names no lifetime.
@@ -155,16 +154,11 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := s.sessions.RevokeToken(r.Context(), id, session.ReasonAdmin)
-	attrs := []any{"op", "token.revoke", "token_id", id}
-	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
-		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
-	}
+	s.auditOp(r, "token.revoke", err, "token_id", id)
 	if err != nil {
-		s.log.Warn("admin operation", append(attrs, "result", "failed", "error_code", errorCode(err))...)
 		s.fail(w, r, err)
 		return
 	}
-	s.log.Info("admin operation", append(attrs, "result", "ok")...)
 	w.WriteHeader(http.StatusNoContent)
 }
 

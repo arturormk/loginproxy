@@ -73,7 +73,7 @@ func TestInvitationsAPI(t *testing.T) {
 	if _, err := c.Invitation(ctx, "internal", inv.ID); apiCode(err) != "invitation_not_found" {
 		t.Errorf("cross-realm lookup: %v", err)
 	}
-	if !strings.Contains(f.logs.String(), "op=invitation.revoke") {
+	if !strings.Contains(f.logs.String(), "event=admin.invitation.revoke") {
 		t.Error("revocation not audited")
 	}
 }

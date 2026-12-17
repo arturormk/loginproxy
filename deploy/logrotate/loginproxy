@@ -1,0 +1,16 @@
+# Rotation of the LoginProxy audit log (audit.file: /var/log/loginproxy/audit.log).
+# Install as /etc/logrotate.d/loginproxy. Keep the retention your security
+# policy requires; 13 weeks is an example. SIGHUP makes LoginProxy reopen
+# the file; it does not reload the configuration.
+/var/log/loginproxy/audit.log {
+    weekly
+    rotate 13
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 loginproxy loginproxy
+    postrotate
+        systemctl kill --kill-whom=main -s HUP loginproxy.service >/dev/null 2>&1 || true
+    endscript
+}

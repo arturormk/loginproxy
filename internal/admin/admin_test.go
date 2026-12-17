@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
@@ -92,7 +93,7 @@ func start(t *testing.T) *fixture {
 		"api":   {RealmName: "internal", SessionScope: "web", Authentication: config.AuthOptional, AccessTokens: true},
 		"plain": {Authentication: config.AuthNone},
 	}
-	srv := &http.Server{Handler: NewServer(mgr, sm, logger).SetApplications(apps), ConnContext: unixsock.ConnContext}
+	srv := &http.Server{Handler: NewServer(mgr, sm, logger).SetApplications(apps).SetAudit(audit.New(logs, false, audit.ClientFull)), ConnContext: unixsock.ConnContext}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	return &fixture{client: NewClient(socket), sessions: sm, socket: socket, logs: logs}
@@ -254,10 +255,10 @@ func TestPasswordsNeverLogged(t *testing.T) {
 	if strings.Contains(logs, "arturo") {
 		t.Errorf("username found in logs:\n%s", logs)
 	}
-	if !strings.Contains(logs, "op=user.create") || !strings.Contains(logs, "peer_uid=") {
+	if !strings.Contains(logs, "event=admin.user.create") || !strings.Contains(logs, "peer_uid=") {
 		t.Errorf("audit entries missing:\n%s", logs)
 	}
-	if !strings.Contains(logs, "op=user.password") || !strings.Contains(logs, "error_code=password_policy") {
+	if !strings.Contains(logs, "event=admin.user.password") || !strings.Contains(logs, "error_code=password_policy") {
 		t.Errorf("failed operation not audited:\n%s", logs)
 	}
 }
@@ -316,7 +317,7 @@ func TestSessionAdministration(t *testing.T) {
 	if inactive, _ := c.Sessions(ctx, "internal", u.ID, true); len(inactive) != 2 {
 		t.Errorf("inactive listing: %d", len(inactive))
 	}
-	if !strings.Contains(f.logs.String(), "op=session.revoke") || !strings.Contains(f.logs.String(), "sessions_revoked=1") {
+	if !strings.Contains(f.logs.String(), "event=admin.user.sessions.revoke") || !strings.Contains(f.logs.String(), "sessions_revoked=1") {
 		t.Errorf("audit log:\n%s", f.logs.String())
 	}
 }
@@ -418,7 +419,7 @@ func TestServiceAccountsAndTokens(t *testing.T) {
 	if strings.Contains(logs, ct.Secret[5:]) || strings.Contains(logs, never.Secret[5:]) {
 		t.Error("token secret logged")
 	}
-	if !strings.Contains(logs, "op=token.create") || !strings.Contains(logs, "op=token.revoke") {
+	if !strings.Contains(logs, "event=admin.token.create") || !strings.Contains(logs, "event=admin.token.revoke") {
 		t.Errorf("audit log:\n%s", logs)
 	}
 }

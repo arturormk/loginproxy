@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
 	"loginproxy/internal/password"
 	"loginproxy/internal/realm"
@@ -73,7 +74,7 @@ func start(t *testing.T) *fixture {
 			SessionVariables: config.SessionVariables{Enabled: true, MaxBytes: 256},
 			Capabilities:     []string{config.CapSessionStatus, config.CapSessionVariables}},
 	}
-	srv := httptest.NewServer(NewServer(realm.NewManager(rl), sm, apps, logger))
+	srv := httptest.NewServer(NewServer(realm.NewManager(rl), sm, apps, logger).SetAudit(audit.New(logs, false, audit.ClientFull)))
 	t.Cleanup(srv.Close)
 	return &fixture{t: t, url: srv.URL, sessions: sm, realm: rl, apps: apps, logs: logs}
 }
@@ -227,7 +228,7 @@ func TestInvitations(t *testing.T) {
 	if r := f.do(forum, "GET", "/v1/invitations?inactive=true", ""); len(r.body["invitations"].([]any)) != 1 {
 		t.Errorf("inactive listing: %s", r.raw)
 	}
-	if !strings.Contains(f.logs.String(), "op=invitation.revoke application=forum") {
+	if !strings.Contains(f.logs.String(), "event=appapi.invitation.revoke outcome=success application=forum") {
 		t.Errorf("revocation not audited:\n%s", f.logs.String())
 	}
 }

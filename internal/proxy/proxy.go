@@ -14,9 +14,12 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
+	"loginproxy/internal/metrics"
 	"loginproxy/internal/protocol"
 	"loginproxy/internal/ratelimit"
 	"loginproxy/internal/realm"
@@ -29,6 +32,10 @@ type Deps struct {
 	Realms   *realm.Manager
 	Sessions *session.Manager
 	Logger   *slog.Logger
+	// Audit receives security events; nil discards them.
+	Audit *audit.Logger
+	// Metrics receives the proxy's metrics; nil discards them.
+	Metrics *metrics.Registry
 }
 
 // Proxy is the http.Handler that serves all ingress traffic.
@@ -44,6 +51,8 @@ type Proxy struct {
 	ipLimit    *ratelimit.Limiter
 	acctLimit  *ratelimit.Limiter
 	log        *slog.Logger
+	aud        *audit.Logger
+	m          *proxyMetrics
 	now        func() time.Time
 }
 
@@ -80,6 +89,8 @@ type forwardInfo struct {
 	haveClient bool
 	proto      string
 	host       string
+	route      string
+	requestID  string
 
 	// Identity, inserted as trusted headers.
 	userID, sessionID, credential, userKind string
@@ -127,7 +138,19 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 		acctLimit: ratelimit.New(ratelimit.Config{Threshold: rl.PerAccount, Lockout: rl.Lockout.D(),
 			MaxLockout: rl.MaxLockout.D(), Window: rl.Window.D()}),
 		log: logger,
+		aud: deps.Audit,
+		m:   newProxyMetrics(deps.Metrics),
 		now: time.Now,
+	}
+	if deps.Metrics != nil {
+		deps.Metrics.NewCollected("loginproxy_rate_limit_entries",
+			"Client addresses and accounts with recent authentication failures held by the rate limiter.",
+			[]string{"key"}, func() []metrics.Sample {
+				return []metrics.Sample{
+					{Labels: []string{"ip"}, Value: float64(p.ipLimit.Len())},
+					{Labels: []string{"account"}, Value: float64(p.acctLimit.Len())},
+				}
+			})
 	}
 	for _, sc := range cfg.SessionScopes {
 		p.ourCookies[strings.ToLower(sc.Cookie.Name)] = true
@@ -195,11 +218,21 @@ func (p *Proxy) newReverseProxy(id string, rc *config.Route) *httputil.ReversePr
 			sanitizeTrailerDeclarations(pr.Out.Trailer, p.routeHeader)
 		},
 		Transport:      newTransport(rc),
+		BufferPool:     copyBuffers,
 		ModifyResponse: p.modifyResponse,
 		ErrorHandler:   p.errorHandler(id),
 		ErrorLog:       slog.NewLogLogger(p.log.Handler(), slog.LevelError),
 	}
 }
+
+// copyBuffers recycles the buffers ReverseProxy copies bodies through,
+// which it would otherwise allocate for every request (docs/PERFORMANCE.md).
+var copyBuffers = &bufferPool{p: sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}}
+
+type bufferPool struct{ p sync.Pool }
+
+func (b *bufferPool) Get() []byte  { return *b.p.Get().(*[]byte) }
+func (b *bufferPool) Put(v []byte) { b.p.Put(&v) }
 
 // apply writes forwarding metadata and the trusted identity protocol
 // headers onto an outbound request.
@@ -348,10 +381,12 @@ func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Req
 		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
+			p.m.upstream.Inc(routeID, "timeout")
 			p.log.Warn("downstream timeout", "route", routeID, "err", err)
 			httpError(w, http.StatusGatewayTimeout)
 			return
 		}
+		p.m.upstream.Inc(routeID, "error")
 		p.log.Warn("downstream error", "route", routeID, "err", err)
 		httpError(w, http.StatusBadGateway)
 	}
@@ -359,9 +394,24 @@ func (p *Proxy) errorHandler(routeID string) func(http.ResponseWriter, *http.Req
 
 // ServeHTTP implements the ordinary request pipeline of BLUEPRINT §12.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	mw := &measuredWriter{ResponseWriter: w, start: time.Now()}
+	p.m.inFlight.Add(1)
+	var routeID string
+	// Deferred: ReverseProxy panics with http.ErrAbortHandler when the
+	// client goes away in the middle of a response.
+	defer func() {
+		p.m.inFlight.Add(-1)
+		p.m.record(routeID, mw)
+	}()
+	routeID = p.serve(mw, r)
+}
+
+// serve processes a request and returns the route it resolved to, if any.
+func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) (routeID string) {
 	// 1. Only trusted ingress sources may talk to LoginProxy.
 	if !p.ingress.trusted(r) {
-		p.log.Warn("refused request from untrusted peer", "peer", r.RemoteAddr)
+		p.m.rejected.Inc(rejectUntrusted)
+		p.aud.Log(r.Context(), "request.untrusted_peer", audit.Refused, "peer", r.RemoteAddr)
 		w.Header().Set("Connection", "close")
 		httpError(w, http.StatusForbidden)
 		return
@@ -372,7 +422,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// other than exactly one value naming a configured route is rejected.
 	names := headerValues(r.Header, p.routeHeader)
 	if len(names) > 1 {
-		p.log.Warn("rejected request with ambiguous route", "values", len(names))
+		p.rejected(r, "", rejectAmbiguousRoute)
 		httpError(w, http.StatusBadRequest)
 		return
 	}
@@ -382,15 +432,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt == nil {
 		if len(names) == 0 {
+			p.m.rejected.Inc(rejectNoRoute)
 			p.log.Warn("rejected request without route header", "header", p.routeHeader)
 		} else {
+			p.m.rejected.Inc(rejectUnknownRoute)
 			p.log.Warn("rejected request for unknown route", "route", names[0])
 		}
 		httpError(w, http.StatusNotFound)
 		return
 	}
 
+	routeID = rt.id
 	if r.Method == http.MethodConnect || !strings.HasPrefix(r.URL.Path, "/") {
+		p.m.rejected.Inc(rejectBadRequest)
 		httpError(w, http.StatusBadRequest)
 		return
 	}
@@ -398,7 +452,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ("/media" + "/../admin"), because neither net/http nor NGINX
 	// (proxy_pass without a URI) normalises the path before it gets here.
 	if hasDotSegment(r.URL.Path) {
-		p.log.Warn("rejected request with dot segments in path", "route", rt.id)
+		p.rejected(r, rt.id, rejectDotSegments)
 		httpError(w, http.StatusBadRequest)
 		return
 	}
@@ -406,7 +460,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read forwarding metadata from the trusted ingress before it is
 	// stripped; Rewrite regenerates it.
 	client, haveClient := p.ingress.clientAddr(r)
-	fi := &forwardInfo{client: client, haveClient: haveClient, proto: forwardedProto(r), host: r.Host, app: rt.app}
+	fi := &forwardInfo{client: client, haveClient: haveClient, proto: forwardedProto(r), host: r.Host,
+		app: rt.app, route: rt.id, requestID: requestID(r)}
 
 	// 3. Remove reserved and regenerated headers. The request is shallow
 	// copied so the server's view of it is left intact; ReverseProxy makes
@@ -421,7 +476,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a := rt.app
 	bearer, ok := takeBearer(out.Header)
 	if !ok {
-		p.log.Warn("rejected request with ambiguous Authorization headers", "route", rt.id)
+		p.rejected(r, rt.id, rejectAmbiguousAuth)
 		httpErrorMsg(w, http.StatusBadRequest, "ambiguous Authorization header")
 		return
 	}
@@ -450,7 +505,62 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 11-13. Forward and stream the response.
+	cred := fi.credential
+	if cred == "" {
+		cred = "none"
+	}
+	p.m.forwarded.Inc(a.name, cred)
 	rt.rp.ServeHTTP(&responseWriter{ResponseWriter: w, ourCookies: p.ourCookies}, out)
+	return
+}
+
+// rejected records a request refused as malformed or suspicious before it
+// was attributed to an application.
+func (p *Proxy) rejected(r *http.Request, routeID, reason string) {
+	p.m.rejected.Inc(reason)
+	attrs := []any{"reason", reason}
+	if routeID != "" {
+		attrs = append(attrs, "route", routeID)
+	}
+	client, ok := p.ingress.clientAddr(r)
+	attrs = append(attrs, p.aud.Client(client, ok)...)
+	if id := requestID(r); id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	p.aud.Log(r.Context(), "request.rejected", audit.Refused, attrs...)
+}
+
+// audit records a security event about a request attributed to an
+// application, with the identifiers that correlate it.
+func (p *Proxy) audit(r *http.Request, fi *forwardInfo, event, outcome string, attrs ...any) {
+	base := []any{"app", fi.app.name, "route", fi.route}
+	if fi.app.realm != nil {
+		base = append(base, "realm", fi.app.realm.Name())
+	}
+	base = append(base, attrs...)
+	base = append(base, p.aud.Client(fi.client, fi.haveClient)...)
+	if fi.requestID != "" {
+		base = append(base, "request_id", fi.requestID)
+	}
+	p.aud.Log(r.Context(), event, outcome, base...)
+}
+
+// requestID returns the request identifier set by NGINX ($request_id in
+// X-Request-Id), for correlating audit records with NGINX and application
+// logs. Anything that does not look like an identifier is ignored.
+func requestID(r *http.Request) string {
+	vs := r.Header.Values("X-Request-Id")
+	if len(vs) != 1 || len(vs[0]) == 0 || len(vs[0]) > 128 {
+		return ""
+	}
+	for _, c := range []byte(vs[0]) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '.', c == ':':
+		default:
+			return ""
+		}
+	}
+	return vs[0]
 }
 
 // hasDotSegment reports whether a decoded URL path contains "." or ".."

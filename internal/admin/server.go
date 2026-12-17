@@ -30,6 +30,8 @@
 //	GET    /v1/application-keys[?application=A&inactive=true]
 //	GET    /v1/application-keys/{id}
 //	DELETE /v1/application-keys/{id}
+//	POST   /v1/backups                             {"keep"?} -> {"path", "manifest", "pruned"}
+//	GET    /v1/backups                             -> {"directory", "backups"}
 //
 // POST .../users accepts "kind": "service" to create a service account,
 // which has no password and authenticates only with access tokens.
@@ -48,6 +50,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
 	"loginproxy/internal/jsonapi"
 
@@ -67,7 +70,15 @@ type Server struct {
 	sessions *session.Manager
 	apps     map[string]*config.Application
 	log      *slog.Logger
+	aud      *audit.Logger
+	backups  *backups
 	mux      *http.ServeMux
+}
+
+// SetAudit sets the audit log that records every administrative change.
+func (s *Server) SetAudit(a *audit.Logger) *Server {
+	s.aud = a
+	return s
 }
 
 // SetApplications tells the server which applications are configured, for
@@ -110,6 +121,8 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("GET /v1/application-keys", s.withSessions(s.listAppKeys))
 	s.mux.HandleFunc("GET /v1/application-keys/{id}", s.withSessions(s.getAppKey))
 	s.mux.HandleFunc("DELETE /v1/application-keys/{id}", s.withSessions(s.revokeAppKey))
+	s.mux.HandleFunc("POST /v1/backups", s.withBackups(s.createBackup))
+	s.mux.HandleFunc("GET /v1/backups", s.withBackups(s.listBackups))
 	return s
 }
 
@@ -360,25 +373,29 @@ func (s *Server) audit(r *http.Request, op string, rl *realm.Realm, userID strin
 	s.auditOp(r, op, err, append(attrs, extra...)...)
 }
 
-// auditOp logs an administrative mutation that may not concern a realm.
+// auditOp records an administrative mutation, which may not concern a
+// realm, as the audit event "admin.<op>", with the identity of the local
+// process that requested it.
 func (s *Server) auditOp(r *http.Request, op string, err error, extra ...any) {
-	attrs := append([]any{"op", op}, extra...)
+	attrs := extra
 	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
 		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
 	}
+	outcome := audit.Success
 	if err != nil {
-		attrs = append(attrs, "result", "failed", "error_code", errorCode(err))
-		s.log.Warn("admin operation", attrs...)
-		return
+		code, _, _, status := classify(err)
+		outcome = audit.Failure
+		if status == http.StatusInternalServerError {
+			outcome = audit.Error
+		}
+		attrs = append(attrs, "error_code", code)
 	}
-	attrs = append(attrs, "result", "ok")
-	s.log.Info("admin operation", attrs...)
+	s.aud.Log(r.Context(), "admin."+op, outcome, attrs...)
 }
 
-func errorCode(err error) string {
-	code, _, _, _ := classify(err)
-	return code
-}
+// errBackup stands for a failed backup in the audit log, whose details
+// are in the operational log.
+var errBackup = errors.New("backup failed")
 
 // classify maps service errors onto API errors.
 func classify(err error) (code, reason, message string, status int) {

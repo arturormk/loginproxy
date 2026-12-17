@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of an application behind LoginProxy (Milestone 7).
+# End-to-end check of an application behind LoginProxy (Milestones 7, 8).
 #
 #     make build
 #     examples/deployment/check.sh
@@ -7,8 +7,9 @@
 # Starts LoginProxy and the reference app (standing in for an application
 # with its own sign-in page) on Unix sockets in a temporary directory, then
 # plays the parts of NGINX, a browser and an agent. curl stands in for NGINX
-# by setting X-Gateway-Route and Host. Exits non-zero if any check fails;
-# stops everything it started.
+# by setting X-Gateway-Route, Host and X-Request-Id. Then checks the
+# operator's view: the audit log, metrics, health, backups and log
+# rotation. Exits non-zero if any check fails; stops everything it started.
 set -euo pipefail
 
 BIN=$(cd "$(dirname "$0")/../../bin" && pwd)
@@ -27,6 +28,8 @@ mkdir "$D/run"
 cat > "$D/lp.yaml" <<EOF
 server: {listen: "unix:$D/run/proxy.sock"}
 administration: {socket: "$D/run/admin.sock"}
+metrics: {listen: "unix:$D/run/metrics.sock"}
+audit: {file: "$D/audit.log"}
 realms: {team: {database: "$D/team.sqlite"}}
 sessions: {database: "$D/sessions.sqlite"}
 session_scopes:
@@ -47,7 +50,8 @@ EOF
 "$BIN/loginproxy" -config "$D/lp.yaml" >"$D/lp.log" 2>&1 & pids+=($!)
 "$BIN/refapp" -listen "unix:$D/run/notes.sock" -name notes >"$D/app.log" 2>&1 & pids+=($!)
 for _ in $(seq 100); do
-    [ -S "$D/run/proxy.sock" ] && [ -S "$D/run/admin.sock" ] && [ -S "$D/run/notes.sock" ] && break
+    [ -S "$D/run/proxy.sock" ] && [ -S "$D/run/admin.sock" ] && [ -S "$D/run/notes.sock" ] &&
+        [ -S "$D/run/metrics.sock" ] && break
     sleep 0.1
 done
 if ! [ -S "$D/run/notes.sock" ] || ! [ -S "$D/run/admin.sock" ]; then echo "services did not start"; cat "$D"/*.log; exit 1; fi
@@ -65,6 +69,7 @@ req() { # req PATH [curl options]: one request through "NGINX" to the notes rout
     local path=$1; shift
     curl -s -o "$D/out" -D "$D/hdr" -w '%{http_code}' --unix-socket "$D/run/proxy.sock" \
         -H "X-Gateway-Route: ${ROUTE:-notes}" -H 'Host: notes.test' -H 'X-Forwarded-Proto: http' \
+        -H "X-Request-Id: ${RID:-check-$RANDOM}" \
         "$@" "http://notes.test$path"
 }
 fail=0
@@ -87,7 +92,7 @@ expect 200 "$(req '/login?next=%2Fprotected')" "the sign-in page itself is open"
 expect 401 "$(req /upload -H "$SAME" --data x)" "anonymous write refused"
 
 # Signing in gives a host-only session the application sees as a UUID.
-expect 303 "$(req /login -c "$D/jar" -H 'Origin: http://notes.test' \
+expect 303 "$(RID=check-login-1 req /login -c "$D/jar" -H 'Origin: http://notes.test' \
     --data-urlencode username=alice --data-urlencode password=correct-horse-battery \
     --data-urlencode next=/protected)" "sign in"
 expect 200 "$(req /whoami -b "$D/jar")" "session reaches the application"
@@ -125,6 +130,29 @@ expect 403 "$(req /whoami -H "Authorization: Bearer $OTHER")" \
 # Signing out ends the session.
 expect 303 "$(req /logout -b "$D/jar" -H 'Origin: http://notes.test' -X POST)" "sign out"
 expect 401 "$(req /upload -b "$D/jar" -H "$SAME" --data x)" "ended session refused"
+
+# The operator's view (Milestone 8).
+metric() { curl -s --unix-socket "$D/run/metrics.sock" http://metrics/metrics | grep -F "$1" | awk '{print $NF}'; }
+audit_has() { grep -q "$1" "$D/audit.log"; }
+expect 200 "$(curl -s -o /dev/null -w '%{http_code}' --unix-socket "$D/run/metrics.sock" http://metrics/ready)" \
+    "readiness check passes"
+expect 1 "$(metric 'loginproxy_audit_events_total{event="auth.login",outcome="success"}')" "sign-in counted"
+expect 2 "$(metric 'loginproxy_accounts{realm="team",status="active"}')" "accounts by realm (alice and the agent)"
+holds "sign-in audited with the NGINX request ID" bash -c \
+    "grep '\"event\":\"auth.login\"' '$D/audit.log' | grep -q '\"request_id\":\"check-login-1\"'"
+holds "cross-site write audited" audit_has '"event":"request.cross_origin"'
+holds "token limited to another application audited" audit_has '"reason":"wrong_scope"'
+holds "no passwords or tokens in the audit log" bash -c \
+    "! grep -qE 'correct-horse|lpt1_|lps1_|alice' '$D/audit.log'"
+expect 1 "$(metric 'loginproxy_http_rejected_total{reason="cross_origin"}')" "cross-site write counted"
+B=$(ctl backup create --keep 3)
+holds "backup made" test -f "$B/manifest.json"
+holds "  ...and verifies" bash -c "$BIN/loginproxyctl backup verify $B >/dev/null"
+mv "$D/audit.log" "$D/audit.log.1"
+kill -HUP "${pids[0]}"
+for _ in $(seq 50); do [ -f "$D/audit.log" ] && break; sleep 0.1; done
+req /whoami -H "Authorization: Bearer $OTHER" >/dev/null
+holds "audit log reopened after rotation (SIGHUP)" audit_has '"event":"token.rejected"'
 
 if [ $fail -ne 0 ]; then
     echo "--- loginproxy log"; tail -20 "$D/lp.log"

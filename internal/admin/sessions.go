@@ -8,7 +8,6 @@ import (
 	"loginproxy/internal/ids"
 	"loginproxy/internal/realm"
 	"loginproxy/internal/session"
-	"loginproxy/internal/unixsock"
 )
 
 // User is an account as the API reports it.
@@ -152,15 +151,7 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, rl *
 }
 
 func (s *Server) auditSession(r *http.Request, id string, err error) {
-	attrs := []any{"op", "session.revoke", "session_id", id}
-	if p, ok := unixsock.PeerFromContext(r.Context()); ok {
-		attrs = append(attrs, "peer_uid", p.UID, "peer_pid", p.PID)
-	}
-	if err != nil {
-		s.log.Warn("admin operation", append(attrs, "result", "failed", "error_code", errorCode(err))...)
-		return
-	}
-	s.log.Info("admin operation", append(attrs, "result", "ok")...)
+	s.auditOp(r, "session.revoke", err, "session_id", id)
 }
 
 // Sessions lists sessions; empty filter fields match everything.

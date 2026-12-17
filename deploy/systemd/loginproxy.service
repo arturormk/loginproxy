@@ -5,7 +5,13 @@ After=network.target
 Before=nginx.service
 
 [Service]
-Type=simple
+# LoginProxy tells systemd when it is ready to serve (after opening its
+# databases and sockets), and sends a watchdog keep-alive while its
+# databases answer: if they stop answering for WatchdogSec, systemd
+# restarts it.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30s
 User=loginproxy
 Group=loginproxy
 ExecStartPre=/usr/local/bin/loginproxy -config /etc/loginproxy/loginproxy.yaml -check
@@ -17,11 +23,15 @@ TimeoutStopSec=40s
 # /run/loginproxy holds the sockets: the proxy socket (if used) with group
 # access for NGINX (add nginx to the loginproxy group), and the admin socket
 # (mode 0600: use "sudo loginproxyctl ..." or run it as the loginproxy user).
-# /var/lib/loginproxy holds the realm databases.
+# /var/lib/loginproxy holds the databases, and backups in backups/.
+# /var/log/loginproxy holds the audit log, if audit.file points there.
+# After rotating it: systemctl kill -s HUP loginproxy (deploy/logrotate/).
 RuntimeDirectory=loginproxy
 RuntimeDirectoryMode=0750
 StateDirectory=loginproxy
 StateDirectoryMode=0700
+LogsDirectory=loginproxy
+LogsDirectoryMode=0700
 UMask=0077
 
 # Hardening.
@@ -36,6 +46,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -47,6 +60,8 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
 CapabilityBoundingSet=
 AmbientCapabilities=
+# Not PrivateUsers=: it would hide the supplementary groups through which
+# LoginProxy reaches application sockets.
 
 [Install]
 WantedBy=multi-user.target

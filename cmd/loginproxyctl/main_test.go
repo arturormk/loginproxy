@@ -21,6 +21,7 @@ import (
 
 type harness struct {
 	t        *testing.T
+	dir      string
 	socket   string
 	realm    *realm.Realm
 	sessions *session.Manager
@@ -57,10 +58,11 @@ func newHarness(t *testing.T) *harness {
 		"web": {RealmName: "internal", SessionScope: "web", Authentication: config.AuthOptional,
 			Endpoints: config.Endpoints{Register: "POST /register"}, Capabilities: []string{config.CapInvitationCreate}},
 	}
-	srv := &http.Server{Handler: admin.NewServer(mgr, sm, nil).SetApplications(apps)}
+	srv := &http.Server{Handler: admin.NewServer(mgr, sm, nil).SetApplications(apps).
+		SetBackupDirectory(filepath.Join(dir, "backups"))}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	return &harness{t: t, socket: socket, realm: rl, sessions: sm}
+	return &harness{t: t, dir: dir, socket: socket, realm: rl, sessions: sm}
 }
 
 type result struct {
@@ -415,5 +417,41 @@ func TestInvitationAndAppKeyCommands(t *testing.T) {
 	}
 	if r = h.call("", false, nil, "app", "key"); r.code != 2 {
 		t.Errorf("usage: %+v", r)
+	}
+}
+
+func TestBackupCommands(t *testing.T) {
+	h := newHarness(t)
+	if r := h.call("pw-123456\n", false, nil, "user", "create", "--realm", "internal", "--password-stdin", "alice"); r.code != 0 {
+		t.Fatalf("create user: %+v", r)
+	}
+	var paths []string
+	for i := 0; i < 3; i++ {
+		r := h.call("", false, nil, "backup", "create", "--keep", "2")
+		if r.code != 0 {
+			t.Fatalf("backup create: %+v", r)
+		}
+		paths = append(paths, strings.TrimSpace(r.stdout))
+		time.Sleep(2 * time.Millisecond) // distinct names
+	}
+	if !strings.HasPrefix(paths[0], filepath.Join(h.dir, "backups")+"/") {
+		t.Errorf("path %q", paths[0])
+	}
+	r := h.call("", false, nil, "backup", "list", "--json")
+	var list admin.BackupList
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &list) != nil || len(list.Backups) != 2 || list.Backups[0].Path != paths[2] {
+		t.Fatalf("list: %+v %+v", r, list)
+	}
+	r = h.call("", false, nil, "backup", "verify", paths[2])
+	if r.code != 0 || !strings.Contains(r.stdout, "realms/internal.sqlite  realm     3/3     ok") {
+		t.Errorf("verify: %+v", r)
+	}
+	os.WriteFile(filepath.Join(paths[2], "sessions.sqlite"), []byte("not a database"), 0o600)
+	r = h.call("", false, nil, "backup", "verify", paths[2])
+	if r.code != 1 || !strings.Contains(r.stdout, "checksum") {
+		t.Errorf("verify damaged: %+v", r)
+	}
+	if r := h.call("", false, nil, "backup", "verify", paths[0]); r.code != 1 {
+		t.Errorf("verify pruned backup: %+v", r)
 	}
 }

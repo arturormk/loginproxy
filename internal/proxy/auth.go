@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"loginproxy/internal/audit"
 	"loginproxy/internal/authreq"
 	"loginproxy/internal/config"
 	"loginproxy/internal/password"
@@ -52,14 +53,14 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 			fi.clearCookie = clearingCookie(a.cookieName, a.cookieSecure)
 		default:
 			// Never treat a failure to validate as anonymous (§11).
-			p.log.Error("session validation failed", "app", a.name, "err", err)
+			p.failure(r, fi, "validate session", err)
 			httpError(w, http.StatusServiceUnavailable)
 			return false
 		}
 	default:
 		// Several cookies with our name: ambiguous (possibly a cookie
 		// injected from a sibling domain). Trust none of them.
-		p.log.Warn("request carried several session cookies; ignoring all", "app", a.name, "count", len(tokens))
+		p.audit(r, fi, "session.cookie_ignored", audit.Refused, "reason", "ambiguous", "count", len(tokens))
 	}
 
 	if op, ok := a.endpoints[r.Method+" "+r.URL.Path]; ok {
@@ -68,12 +69,11 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 	if sess != nil {
 		// A session cookie is ambient authority: a page on another site
 		// could make the browser send it. Unsafe methods must therefore
-		// come from the application's own origin (ADR 0014). Check
-		// allows GET, HEAD and OPTIONS, and non-browser clients.
+		// come from the application's own origin (ADR 0014). Non-browser
+		// clients pass.
 		if a.csrfSessions {
 			if err := a.csrf.Check(r); err != nil {
-				p.log.Warn("cross-origin session request rejected", "app", a.name, "method", r.Method,
-					"origin", r.Header.Get("Origin"), "sec_fetch_site", r.Header.Get("Sec-Fetch-Site"))
+				p.crossOrigin(r, fi, "")
 				httpErrorMsg(w, http.StatusForbidden, "cross-origin request rejected")
 				return false
 			}
@@ -109,6 +109,9 @@ func (p *Proxy) resolve(ctx context.Context, a *app, token string) (session.Sess
 	// this is the safety net.
 	if err := p.sessions.Revoke(ctx, s.ID, reason); err != nil && !errors.Is(err, session.ErrNoSession) {
 		p.log.Error("could not revoke session of unavailable account", "session_id", s.ID, "err", err)
+	} else {
+		p.aud.Log(ctx, "session.revoke", audit.Success, "app", a.name, "realm", a.realm.Name(),
+			"user_id", s.UserID, "session_id", s.ID, "reason", reason)
 	}
 	return session.Session{}, "", session.ErrNoSession
 }
@@ -141,7 +144,7 @@ func bearerError(w http.ResponseWriter, status int, code, desc string) {
 func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, secret string) bool {
 	ctx := r.Context()
 	if a.mode == config.AuthNone || !a.accessTokens {
-		p.log.Warn("access token sent to an application that does not accept access tokens", "app", a.name, "client", fi.client)
+		p.tokenRejected(r, fi, "reason", "not_accepted")
 		bearerError(w, http.StatusUnauthorized, "invalid_token", "this application does not accept access tokens")
 		return false
 	}
@@ -150,29 +153,29 @@ func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app
 		return false
 	}
 	if p.sessions == nil || a.realm == nil {
-		p.log.Error("access token authentication without sessions or realm", "app", a.name)
+		p.failure(r, fi, "access token authentication", errors.New("no sessions database or realm"))
 		httpError(w, http.StatusServiceUnavailable)
 		return false
 	}
 	t, err := p.sessions.ValidateToken(ctx, secret)
 	switch {
 	case errors.Is(err, session.ErrNoToken):
-		p.log.Warn("invalid access token", "app", a.name, "client", fi.client)
+		p.tokenRejected(r, fi, "reason", "invalid")
 		bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
 		return false
 	case err != nil:
-		p.log.Error("access token validation failed", "app", a.name, "err", err)
+		p.failure(r, fi, "validate access token", err)
 		httpError(w, http.StatusServiceUnavailable)
 		return false
 	}
 	if t.Scope != a.scope || !t.Allows(a.name) {
-		p.log.Warn("access token used outside its scope", "app", a.name, "token_id", t.ID, "client", fi.client)
+		p.tokenRejected(r, fi, "reason", "wrong_scope", "token_id", t.ID, "user_id", t.UserID)
 		bearerError(w, http.StatusForbidden, "insufficient_scope", "the access token is not valid for this application")
 		return false
 	}
 	kind, reason, err := p.accountState(ctx, a, t.UserID)
 	if err != nil {
-		p.log.Error("account lookup failed", "app", a.name, "err", err)
+		p.failure(r, fi, "look up account", err)
 		httpError(w, http.StatusServiceUnavailable)
 		return false
 	}
@@ -180,6 +183,7 @@ func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app
 		if err := p.sessions.RevokeToken(ctx, t.ID, reason); err != nil && !errors.Is(err, session.ErrNoToken) {
 			p.log.Error("could not revoke access token of unavailable account", "token_id", t.ID, "err", err)
 		}
+		p.tokenRejected(r, fi, "reason", reason, "token_id", t.ID, "user_id", t.UserID)
 		bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
 		return false
 	}
@@ -211,6 +215,7 @@ func (a *app) isPublic(path string) bool {
 
 // unauthenticated answers a request that requires authentication.
 func (p *Proxy) unauthenticated(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo) {
+	p.m.rejected.Inc(rejectUnauthenticated)
 	if fi.clearCookie != nil {
 		w.Header().Add("Set-Cookie", fi.clearCookie.String())
 	}
@@ -243,13 +248,12 @@ func (p *Proxy) operation(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 	fi.operation = op
 	fi.noStore = true
 	if err := a.csrf.Check(r); err != nil {
-		p.log.Warn("cross-origin authentication request rejected", "app", a.name, "operation", op,
-			"origin", r.Header.Get("Origin"), "sec_fetch_site", r.Header.Get("Sec-Fetch-Site"))
+		p.crossOrigin(r, fi, op)
 		httpErrorMsg(w, http.StatusForbidden, "cross-origin request rejected")
 		return false
 	}
 	if p.sessions == nil || a.realm == nil {
-		p.log.Error("authentication operation without sessions or realm", "app", a.name)
+		p.failure(r, fi, op, errors.New("no sessions database or realm"))
 		httpError(w, http.StatusServiceUnavailable)
 		return false
 	}
@@ -276,8 +280,46 @@ func (p *Proxy) ipKey(fi *forwardInfo) string {
 	return "ip:unknown"
 }
 
+// tokenRejected records an access token that was not accepted.
+func (p *Proxy) tokenRejected(r *http.Request, fi *forwardInfo, attrs ...any) {
+	p.m.rejected.Inc(rejectToken)
+	p.audit(r, fi, "token.rejected", audit.Refused, attrs...)
+}
+
+// crossOrigin records a request refused by the cross-origin check. op is
+// the authentication operation, if any.
+func (p *Proxy) crossOrigin(r *http.Request, fi *forwardInfo, op string) {
+	p.m.rejected.Inc(rejectCrossOrigin)
+	attrs := []any{"method", r.Method, "origin", clip(r.Header.Get("Origin")),
+		"sec_fetch_site", clip(r.Header.Get("Sec-Fetch-Site"))}
+	if up := r.Header.Get("Upgrade"); up != "" {
+		attrs = append(attrs, "upgrade", clip(up))
+	}
+	if op != "" {
+		attrs = append(attrs, "operation", op)
+	}
+	p.audit(r, fi, "request.cross_origin", audit.Refused, attrs...)
+}
+
+// clip bounds a client-supplied value recorded in the audit log.
+func clip(s string) string {
+	const max = 200
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+// failure records an infrastructure failure that prevented authentication:
+// in the operational log with the error, and as an audit event.
+func (p *Proxy) failure(r *http.Request, fi *forwardInfo, step string, err error) {
+	p.m.rejected.Inc(rejectUnavailable)
+	p.log.Error("authentication infrastructure failure", "app", fi.app.name, "step", step, "err", err)
+	p.audit(r, fi, "service.failure", audit.Error, "step", step)
+}
+
 // throttled answers 429 if any key is locked out.
-func (p *Proxy) throttled(w http.ResponseWriter, a *app, op string, limiters ...func() time.Duration) bool {
+func (p *Proxy) throttled(w http.ResponseWriter, r *http.Request, fi *forwardInfo, op string, limiters ...func() time.Duration) bool {
 	var wait time.Duration
 	for _, f := range limiters {
 		wait = max(wait, f())
@@ -285,19 +327,21 @@ func (p *Proxy) throttled(w http.ResponseWriter, a *app, op string, limiters ...
 	if wait <= 0 {
 		return false
 	}
-	p.log.Warn("authentication attempt refused by rate limit", "app", a.name, "operation", op, "retry_after", wait.Round(time.Second))
+	p.m.rejected.Inc(rejectRateLimited)
+	p.audit(r, fi, "auth."+op, audit.Refused, "reason", "rate_limited", "retry_after", wait.Round(time.Second).String())
 	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 	httpErrorMsg(w, http.StatusTooManyRequests, "too many attempts; try again later")
 	return true
 }
 
-func (p *Proxy) badRequest(w http.ResponseWriter, a *app, op string, err error) {
+func (p *Proxy) badRequest(w http.ResponseWriter, r *http.Request, fi *forwardInfo, op string, err error) {
 	status, msg := http.StatusBadRequest, "malformed authentication request"
 	var ae *authreq.Error
 	if errors.As(err, &ae) {
 		status, msg = ae.Status, ae.Message
 	}
-	p.log.Warn("malformed authentication request", "app", a.name, "operation", op, "problem", msg)
+	p.m.rejected.Inc(rejectMalformedAuth)
+	p.audit(r, fi, "auth."+op, audit.Refused, "reason", "malformed", "problem", msg)
 	httpErrorMsg(w, status, msg)
 }
 
@@ -310,8 +354,10 @@ func replaceBody(r *http.Request, b *authreq.Body) {
 	r.GetBody = nil
 }
 
-func (p *Proxy) unavailable(w http.ResponseWriter, a *app, op, what string, err error) bool {
-	p.log.Error("authentication operation failed", "app", a.name, "operation", op, "step", what, "err", err)
+func (p *Proxy) unavailable(w http.ResponseWriter, r *http.Request, fi *forwardInfo, op, what string, err error) bool {
+	p.m.rejected.Inc(rejectUnavailable)
+	p.log.Error("authentication operation failed", "app", fi.app.name, "operation", op, "step", what, "err", err)
+	p.audit(r, fi, "auth."+op, audit.Error, "step", what)
 	httpError(w, http.StatusServiceUnavailable)
 	return false
 }
@@ -319,12 +365,12 @@ func (p *Proxy) unavailable(w http.ResponseWriter, a *app, op, what string, err 
 func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	ctx := r.Context()
 	ipKey := p.ipKey(fi)
-	if p.throttled(w, a, config.OpLogin, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
+	if p.throttled(w, r, fi, config.OpLogin, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
 		return false
 	}
 	body, err := authreq.Parse(r, "username", "password", "remember")
 	if err != nil {
-		p.badRequest(w, a, config.OpLogin, err)
+		p.badRequest(w, r, fi, config.OpLogin, err)
 		return false
 	}
 	username, err := body.String("username")
@@ -336,12 +382,12 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 		remember, err = body.Bool("remember")
 	}
 	if err != nil {
-		p.badRequest(w, a, config.OpLogin, err)
+		p.badRequest(w, r, fi, config.OpLogin, err)
 		return false
 	}
 	pw, _ := body.String("password")
 	acctKey := "login:" + a.realm.Name() + ":" + realm.Key(username)
-	if p.throttled(w, a, config.OpLogin, func() time.Duration { return p.acctLimit.Blocked(acctKey) }) {
+	if p.throttled(w, r, fi, config.OpLogin, func() time.Duration { return p.acctLimit.Blocked(acctKey) }) {
 		return false
 	}
 	body.Remove("username", "password", "remember")
@@ -352,45 +398,45 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	switch {
 	case errors.As(err, &ae):
 		lock := max(p.ipLimit.Fail(ipKey), p.acctLimit.Fail(acctKey))
-		attrs := []any{"app", a.name, "realm", a.realm.Name(), "reason", ae.Reason, "client", fi.client}
+		attrs := []any{"reason", reasonInvalidCredentials, "detail", ae.Reason}
 		if ae.UserID != "" {
 			attrs = append(attrs, "user_id", ae.UserID)
 		}
 		if lock > 0 {
-			attrs = append(attrs, "lockout", lock)
+			attrs = append(attrs, "lockout", lock.String())
 		}
-		p.log.Warn("login failed", attrs...)
+		p.audit(r, fi, "auth.login", audit.Failure, attrs...)
 		// A failed login never carries an identity, not even that of an
 		// existing session, so it cannot be mistaken for success (§14).
 		// The existing session itself is left untouched.
 		fi.result, fi.reason = resultFailure, reasonInvalidCredentials
 		return true
 	case err != nil:
-		return p.unavailable(w, a, config.OpLogin, "authenticate", err)
+		return p.unavailable(w, r, fi, config.OpLogin, "authenticate", err)
 	}
 	p.acctLimit.Reset(acctKey)
 
-	ns, ok := p.startSession(ctx, w, a, fi, config.OpLogin, sess, u, remember)
+	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpLogin, sess, u, remember)
 	if !ok {
 		return false
 	}
-	p.log.Info("login succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
-		"session_id", ns.ID, "remember", ns.Remember, "client", fi.client)
+	p.audit(r, fi, "auth.login", audit.Success, append([]any{"user_id", u.ID, "session_id", ns.ID,
+		"remember", ns.Remember}, replaced(sess)...)...)
 	return true
 }
 
 // startSession gives the request a new session for u, replacing any
 // existing one: no session fixation, and no silent switch between users.
-func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, a *app, fi *forwardInfo, op string,
+func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, op string,
 	sess *session.Session, u realm.User, remember bool) (session.Session, bool) {
 	if sess != nil {
 		if err := p.sessions.Revoke(ctx, sess.ID, session.ReasonRelogin); err != nil && !errors.Is(err, session.ErrNoSession) {
-			return session.Session{}, p.unavailable(w, a, op, "revoke previous session", err)
+			return session.Session{}, p.unavailable(w, r, fi, op, "revoke previous session", err)
 		}
 	}
 	ns, token, err := p.sessions.Create(ctx, a.scope, u.ID, remember)
 	if err != nil {
-		return session.Session{}, p.unavailable(w, a, op, "create session", err)
+		return session.Session{}, p.unavailable(w, r, fi, op, "create session", err)
 	}
 	var persist time.Time
 	if ns.Remember {
@@ -404,6 +450,14 @@ func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, a *app,
 	return ns, true
 }
 
+// replaced names the session a new one replaced, for the audit record.
+func replaced(sess *session.Session) []any {
+	if sess == nil {
+		return nil
+	}
+	return []any{"replaced_session_id", sess.ID}
+}
+
 // register creates an account with an invitation (BLUEPRINT §20) and
 // starts a session for it. The account, the invitation's consumption and
 // the forwarded request's identity all come from LoginProxy; the
@@ -411,7 +465,7 @@ func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, a *app,
 func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	ctx := r.Context()
 	ipKey := p.ipKey(fi)
-	if p.throttled(w, a, config.OpRegister, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
+	if p.throttled(w, r, fi, config.OpRegister, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
 		return false
 	}
 	body, err := authreq.Parse(r, "username", "password", "invitation", "remember")
@@ -430,7 +484,7 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		remember, err = body.Bool("remember")
 	}
 	if err != nil {
-		p.badRequest(w, a, config.OpRegister, err)
+		p.badRequest(w, r, fi, config.OpRegister, err)
 		return false
 	}
 	body.Remove("username", "password", "invitation", "remember")
@@ -446,53 +500,56 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 	switch {
 	case errors.As(err, &ie):
 		lock := p.ipLimit.Fail(ipKey)
-		attrs := []any{"app", a.name, "realm", a.realm.Name(), "reason", ie.Reason, "client", fi.client}
+		attrs := []any{"reason", reasonInvalidInvitation, "detail", ie.Reason}
 		if ie.InvitationID != "" {
 			attrs = append(attrs, "invitation_id", ie.InvitationID)
 		}
 		if lock > 0 {
-			attrs = append(attrs, "lockout", lock)
+			attrs = append(attrs, "lockout", lock.String())
 		}
-		p.log.Warn("registration refused: invitation not accepted", attrs...)
+		p.audit(r, fi, "auth.register", audit.Failure, attrs...)
 		fi.result, fi.reason = resultFailure, reasonInvalidInvitation
 		return true
 	case errors.Is(err, realm.ErrUsernameTaken):
 		// Only someone holding a valid invitation gets this far. Counting
 		// it as a failure bounds how many names they can probe.
 		p.ipLimit.Fail(ipKey)
-		p.log.Info("registration refused: username taken", "app", a.name, "realm", a.realm.Name(), "client", fi.client)
+		p.audit(r, fi, "auth.register", audit.Failure, "reason", reasonUsernameTaken)
 		fi.result, fi.reason = resultFailure, reasonUsernameTaken
 		return true
 	case errors.As(err, &ue):
+		p.audit(r, fi, "auth.register", audit.Failure, "reason", reasonInvalidUsername, "detail", ue.Reason)
 		fi.result, fi.reason, fi.detail = resultFailure, reasonInvalidUsername, ue.Reason
 		return true
 	case errors.As(err, &pe):
+		p.audit(r, fi, "auth.register", audit.Failure, "reason", reasonPasswordPolicy, "detail", pe.Reason)
 		fi.result, fi.reason, fi.detail = resultFailure, reasonPasswordPolicy, pe.Reason
 		return true
 	case err != nil:
-		return p.unavailable(w, a, config.OpRegister, "register", err)
+		return p.unavailable(w, r, fi, config.OpRegister, "register", err)
 	}
 
 	// The account exists from here on, whatever happens to the session.
-	ns, ok := p.startSession(ctx, w, a, fi, config.OpRegister, sess, u, remember)
+	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, remember)
 	if !ok {
 		p.log.Error("account was registered but no session could be started; the user can log in",
 			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)
+		p.audit(r, fi, "auth.register", audit.Success, "user_id", u.ID, "invitation_id", inv.ID, "session", "not_started")
 		return false
 	}
 	fi.invitationID = inv.ID
-	p.log.Info("registration succeeded", "app", a.name, "realm", a.realm.Name(), "user_id", u.ID,
-		"session_id", ns.ID, "invitation_id", inv.ID, "client", fi.client)
+	p.audit(r, fi, "auth.register", audit.Success, append([]any{"user_id", u.ID, "session_id", ns.ID,
+		"invitation_id", inv.ID}, replaced(sess)...)...)
 	return true
 }
 
 func (p *Proxy) logout(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	if sess != nil {
 		if err := p.sessions.Revoke(r.Context(), sess.ID, session.ReasonLogout); err != nil && !errors.Is(err, session.ErrNoSession) {
-			return p.unavailable(w, a, config.OpLogout, "revoke session", err)
+			return p.unavailable(w, r, fi, config.OpLogout, "revoke session", err)
 		}
 		fi.endedSessionID, fi.endedUserID = sess.ID, sess.UserID
-		p.log.Info("logout", "app", a.name, "user_id", sess.UserID, "session_id", sess.ID)
+		p.audit(r, fi, "auth.logout", audit.Success, "user_id", sess.UserID, "session_id", sess.ID)
 	}
 	// Logging out without a session is not an error: the outcome the
 	// client asked for holds.
@@ -503,17 +560,18 @@ func (p *Proxy) logout(w http.ResponseWriter, r *http.Request, a *app, fi *forwa
 
 func (p *Proxy) logoutAll(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	if sess == nil {
+		p.audit(r, fi, "auth.logout_all", audit.Failure, "reason", reasonUnauthenticated)
 		fi.result, fi.reason = resultFailure, reasonUnauthenticated
 		return true
 	}
 	n, err := p.sessions.RevokeUser(r.Context(), sess.Realm, sess.UserID, "", session.ReasonLogoutAll)
 	if err != nil {
-		return p.unavailable(w, a, config.OpLogoutAll, "revoke sessions", err)
+		return p.unavailable(w, r, fi, config.OpLogoutAll, "revoke sessions", err)
 	}
 	fi.endedSessionID, fi.endedUserID = sess.ID, sess.UserID
 	fi.clearCookie = clearingCookie(a.cookieName, a.cookieSecure)
 	fi.result = resultSuccess
-	p.log.Info("logout from all sessions", "app", a.name, "user_id", sess.UserID, "sessions", n)
+	p.audit(r, fi, "auth.logout_all", audit.Success, "user_id", sess.UserID, "session_id", sess.ID, "sessions_revoked", n)
 	return true
 }
 
@@ -528,13 +586,14 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 		next, err = body.String("new_password")
 	}
 	if err != nil {
-		p.badRequest(w, a, config.OpPassword, err)
+		p.badRequest(w, r, fi, config.OpPassword, err)
 		return false
 	}
 	body.Remove("current_password", "new_password")
 	replaceBody(r, body)
 
 	if sess == nil {
+		p.audit(r, fi, "auth.password", audit.Failure, "reason", reasonUnauthenticated)
 		fi.result, fi.reason = resultFailure, reasonUnauthenticated
 		return true
 	}
@@ -542,7 +601,7 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 
 	ipKey := p.ipKey(fi)
 	acctKey := "password:" + sess.Realm + ":" + sess.UserID
-	if p.throttled(w, a, config.OpPassword,
+	if p.throttled(w, r, fi, config.OpPassword,
 		func() time.Duration { return p.ipLimit.Blocked(ipKey) },
 		func() time.Duration { return p.acctLimit.Blocked(acctKey) }) {
 		return false
@@ -554,12 +613,12 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 	case errors.As(err, &ae):
 		p.ipLimit.Fail(ipKey)
 		p.acctLimit.Fail(acctKey)
-		p.log.Warn("password change refused: current password not verified", "app", a.name,
-			"user_id", sess.UserID, "reason", ae.Reason, "client", fi.client)
+		p.audit(r, fi, "auth.password", audit.Failure, "reason", reasonInvalidCredentials, "detail", ae.Reason,
+			"user_id", sess.UserID, "session_id", sess.ID)
 		fi.result, fi.reason = resultFailure, reasonInvalidCredentials
 		return true
 	case err != nil:
-		return p.unavailable(w, a, config.OpPassword, "verify current password", err)
+		return p.unavailable(w, r, fi, config.OpPassword, "verify current password", err)
 	}
 	p.acctLimit.Reset(acctKey)
 
@@ -567,21 +626,23 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 	var pe *password.PolicyError
 	switch {
 	case errors.As(err, &pe):
+		p.audit(r, fi, "auth.password", audit.Failure, "reason", reasonPasswordPolicy, "detail", pe.Reason,
+			"user_id", sess.UserID, "session_id", sess.ID)
 		fi.result, fi.reason, fi.detail = resultFailure, reasonPasswordPolicy, pe.Reason
 		return true
 	case err != nil:
-		return p.unavailable(w, a, config.OpPassword, "set password", err)
+		return p.unavailable(w, r, fi, config.OpPassword, "set password", err)
 	}
 
 	// Every other session of the user ends; this one continues with a
 	// fresh token (decision recorded in ADR 0009).
 	n, err := p.sessions.RevokeUser(ctx, sess.Realm, sess.UserID, sess.ID, session.ReasonPasswordChange)
 	if err != nil {
-		return p.unavailable(w, a, config.OpPassword, "revoke other sessions (password was changed)", err)
+		return p.unavailable(w, r, fi, config.OpPassword, "revoke other sessions (password was changed)", err)
 	}
 	ns, token, err := p.sessions.Rotate(ctx, sess.ID)
 	if err != nil {
-		return p.unavailable(w, a, config.OpPassword, "rotate session (password was changed)", err)
+		return p.unavailable(w, r, fi, config.OpPassword, "rotate session (password was changed)", err)
 	}
 	var persist time.Time
 	if ns.Remember {
@@ -589,6 +650,6 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 	}
 	fi.setCookie = sessionCookie(a.cookieName, token, a.cookieSecure, persist, p.now())
 	fi.result = resultSuccess
-	p.log.Info("password changed", "app", a.name, "user_id", sess.UserID, "other_sessions_revoked", n)
+	p.audit(r, fi, "auth.password", audit.Success, "user_id", sess.UserID, "session_id", sess.ID, "sessions_revoked", n)
 	return true
 }

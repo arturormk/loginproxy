@@ -21,6 +21,13 @@ server:
 administration:
   socket: "/run/loginproxy/admin.sock"
 
+# Security events in their own file (rotated by deploy/logrotate/), and
+# metrics for Prometheus or a health check on a private socket.
+audit:
+  file: "/var/log/loginproxy/audit.log"
+metrics:
+  listen: "unix:/run/loginproxy/metrics.sock"
+
 # Everyone with an account in this realm can sign in: membership is the
 # realm. An application with different members needs its own realm.
 realms:

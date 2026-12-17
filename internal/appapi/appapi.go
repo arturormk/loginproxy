@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"loginproxy/internal/admin"
+	"loginproxy/internal/audit"
 	"loginproxy/internal/config"
 	"loginproxy/internal/jsonapi"
 	"loginproxy/internal/realm"
@@ -60,7 +61,14 @@ type Server struct {
 	sessions *session.Manager
 	apps     map[string]*config.Application
 	log      *slog.Logger
+	aud      *audit.Logger
 	mux      *http.ServeMux
+}
+
+// SetAudit sets the audit log that records changes and refused requests.
+func (s *Server) SetAudit(a *audit.Logger) *Server {
+	s.aud = a
+	return s
 }
 
 // NewServer returns the application API handler.
@@ -118,11 +126,12 @@ func (s *Server) auth(capability string, h handler) http.HandlerFunc {
 		k, err := s.sessions.ValidateAppKey(r.Context(), strings.TrimSpace(key))
 		switch {
 		case errors.Is(err, session.ErrNoAppKey):
-			s.log.Warn("application API request with an invalid key", peerAttrs(r.Context())...)
+			s.aud.Log(r.Context(), "appapi.auth", audit.Refused, append([]any{"reason", "invalid_key"}, peerAttrs(r.Context())...)...)
 			unauthorized(w, "the application key is invalid or revoked")
 			return
 		case err != nil:
 			s.log.Error("application key validation failed", "err", err)
+			s.aud.Log(r.Context(), "service.failure", audit.Error, "component", "appapi", "step", "validate application key")
 			jsonapi.WriteError(w, http.StatusServiceUnavailable, "unavailable", "", "service unavailable")
 			return
 		}
@@ -135,15 +144,15 @@ func (s *Server) auth(capability string, h handler) http.HandlerFunc {
 			rl, ok = s.realms.Get(cfg.RealmName)
 		}
 		if !ok || len(cfg.Capabilities) == 0 {
-			s.log.Warn("application key for an application that is no longer configured with capabilities",
-				append(peerAttrs(r.Context()), "application", k.Application, "key_id", k.ID)...)
+			s.aud.Log(r.Context(), "appapi.auth", audit.Refused, append([]any{"reason", "not_configured",
+				"application", k.Application, "key_id", k.ID}, peerAttrs(r.Context())...)...)
 			unauthorized(w, "the application has no access to this API")
 			return
 		}
 		c := &caller{name: k.Application, keyID: k.ID, cfg: cfg, realm: rl}
 		if capability != "" && !cfg.HasCapability(capability) {
-			s.log.Warn("application API request without the required capability",
-				append(peerAttrs(r.Context()), "application", c.name, "capability", capability)...)
+			s.aud.Log(r.Context(), "appapi.auth", audit.Refused, append([]any{"reason", "capability_required",
+				"application", c.name, "key_id", c.keyID, "capability", capability}, peerAttrs(r.Context())...)...)
 			jsonapi.WriteError(w, http.StatusForbidden, "capability_required", capability,
 				"this application lacks the "+capability+" capability")
 			return
@@ -159,15 +168,17 @@ func peerAttrs(ctx context.Context) []any {
 	return nil
 }
 
-// audit logs a change made through the API.
+// audit records a change made through the API as the audit event
+// "appapi.<op>".
 func (s *Server) audit(r *http.Request, c *caller, op string, err error, extra ...any) {
-	attrs := append([]any{"op", op, "application", c.name, "key_id", c.keyID, "realm", c.realm.Name()}, extra...)
+	attrs := append([]any{"application", c.name, "key_id", c.keyID, "realm", c.realm.Name()}, extra...)
 	attrs = append(attrs, peerAttrs(r.Context())...)
+	outcome := audit.Success
 	if err != nil {
-		s.log.Warn("application API operation", append(attrs, "result", "failed", "err", err.Error())...)
-		return
+		outcome = audit.Failure
+		attrs = append(attrs, "problem", err.Error())
 	}
-	s.log.Info("application API operation", append(attrs, "result", "ok")...)
+	s.aud.Log(r.Context(), "appapi."+op, outcome, attrs...)
 }
 
 // Info is returned by GET /v1/application.
