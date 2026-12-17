@@ -111,6 +111,7 @@ Each application is not trusted to get them right.
 - This closes login CSRF, where an attacker logs the victim into the
   attacker's account. It also stops forced logout and forced password
   change. Ordinary application routes are left to the application.
+  (Superseded for session-authenticated requests by ADR 0014.)
 
 ### Rate limiting
 

@@ -52,6 +52,12 @@ const (
 	AuthRequired = "required"
 )
 
+// Cross-origin protection settings of an application (ADR 0014).
+const (
+	CrossOriginSessions  = "sessions"
+	CrossOriginEndpoints = "endpoints"
+)
+
 // Application is a logical service using LoginProxy (BLUEPRINT §6.2).
 type Application struct {
 	// Realm, if given, must be the realm of the session scope.
@@ -74,7 +80,15 @@ type Application struct {
 
 	// TrustedOrigins may submit authentication requests cross-origin, in
 	// addition to the request's own host. Example: "https://app.example.org".
+	// With cross-origin protection "sessions", they may also send
+	// session-authenticated requests.
 	TrustedOrigins []string `yaml:"trusted_origins"`
+
+	// CrossOriginProtection is "sessions" (the default): browser requests
+	// with an unsafe method that a session cookie authenticates must be
+	// same-origin, like requests to authentication endpoints; or
+	// "endpoints": only authentication endpoints are checked (ADR 0014).
+	CrossOriginProtection string `yaml:"cross_origin_protection"`
 
 	Endpoints Endpoints `yaml:"endpoints"`
 
@@ -258,7 +272,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 			p.add("%s.authentication: \"none\" cannot be combined with a session scope", where)
 		}
 		if a.Endpoints != (Endpoints{}) || len(a.PublicPaths) > 0 || a.LoginRedirect != "" || len(a.TrustedOrigins) > 0 ||
-			a.Realm != "" || a.AccessTokens || len(a.Capabilities) > 0 || a.SessionVariables != (SessionVariables{}) {
+			a.CrossOriginProtection != "" || a.Realm != "" || a.AccessTokens || len(a.Capabilities) > 0 || a.SessionVariables != (SessionVariables{}) {
 			p.add("%s: authentication settings require a session_scope", where)
 		}
 		return
@@ -296,6 +310,14 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 			!strings.HasPrefix(u.Path, "/") || strings.HasPrefix(a.LoginRedirect, "//") || strings.Contains(a.LoginRedirect, "\\") {
 			p.add("%s.login_redirect: must be a path on the same host, such as /login", where)
 		}
+	}
+	switch a.CrossOriginProtection {
+	case "":
+		a.CrossOriginProtection = CrossOriginSessions
+	case CrossOriginSessions, CrossOriginEndpoints:
+	default:
+		p.add("%s.cross_origin_protection: %q must be %q or %q", where, a.CrossOriginProtection,
+			CrossOriginSessions, CrossOriginEndpoints)
 	}
 	for _, o := range a.TrustedOrigins {
 		u, err := url.Parse(o)

@@ -6,10 +6,11 @@ behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0009](adr/0009-authentication-operations.md),
 [ADR 0010](adr/0010-access-tokens-and-service-accounts.md),
 [ADR 0011](adr/0011-registration-and-invitations.md),
-[ADR 0012](adr/0012-application-api.md) and
-[ADR 0013](adr/0013-session-variables.md).
+[ADR 0012](adr/0012-application-api.md),
+[ADR 0013](adr/0013-session-variables.md) and
+[ADR 0014](adr/0014-cross-origin-protection-for-sessions.md).
 
-Status: Milestone 6. Header names are provisional until version 1.0.
+Status: Milestone 7 (in progress). Header names are provisional until version 1.0.
 
 ## Trust
 
@@ -226,9 +227,31 @@ application:
 | 400 / 413 / 415 | malformed authentication request |
 | 401 / 403 + `WWW-Authenticate: Bearer …` | access token not accepted (see above) |
 | 401 / 302 | anonymous request in `required` mode |
-| 403 | cross-origin request to an authentication endpoint (`Sec-Fetch-Site` or `Origin`, unless listed in `trusted_origins`) |
+| 403 | cross-origin request to an authentication endpoint, or with an unsafe method and a session cookie (see below) |
 | 429 + `Retry-After` | too many failed attempts from the client address or for the account |
 | 503 | the session or account store is unavailable; never downgraded to anonymous |
+
+### Cross-origin requests with a session
+
+A session cookie is sent by the browser on its own, so LoginProxy makes
+sure that requests it authenticates really come from your pages
+([ADR 0014](adr/0014-cross-origin-protection-for-sessions.md)). A
+request with a session cookie and a method other than `GET`, `HEAD` or
+`OPTIONS` is refused with `403` when:
+
+- its `Sec-Fetch-Site` is anything but `same-origin` or `none`, which
+  includes `same-site` requests from sibling subdomains; or
+- without `Sec-Fetch-Site`, its `Origin` does not match `Host`,
+
+unless the origin is listed in `trusted_origins`. Requests without either
+header (non-browser clients), access-token requests and anonymous
+requests are not checked.
+
+- Keep state-changing operations off `GET`; LoginProxy cannot protect
+  them.
+- `cross_origin_protection: endpoints` turns this off for an application,
+  leaving only authentication endpoints checked. The application must
+  then protect its own state-changing routes.
 
 ## Session variables
 

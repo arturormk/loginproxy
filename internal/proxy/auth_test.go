@@ -90,6 +90,7 @@ applications:
     endpoints: {login: "POST /login"}
   locked401: {session_scope: web, authentication: required}
   plain: {}
+  legacy: {session_scope: web, cross_origin_protection: endpoints}
   api: {session_scope: web, access_tokens: true, endpoints: {logout: "POST /logout"}}
   cli: {session_scope: web, authentication: required, access_tokens: true}
   otherapi: {session_scope: other, access_tokens: true}
@@ -105,6 +106,7 @@ routes:
   locked: {application: locked, upstream: %[2]q}
   locked401: {application: locked401, upstream: %[2]q}
   plain: {application: plain, upstream: %[2]q}
+  legacy: {application: legacy, upstream: %[2]q}
   api: {application: api, upstream: %[2]q}
   cli: {application: cli, upstream: %[2]q}
   otherapi: {application: otherapi, upstream: %[2]q}
@@ -624,6 +626,55 @@ func TestCrossOriginLoginRejected(t *testing.T) {
 	e.req("app", "POST", "/logout", "", "", map[string]string{"Sec-Fetch-Site": "cross-site"})
 	if e.downstreamHits() != before {
 		t.Error("cross-site logout reached the application")
+	}
+}
+
+func TestCrossOriginSessionRequests(t *testing.T) {
+	e := newAuthEnv(t)
+	u := e.user("arturo", "example-password")
+	cookie := e.login("app", "arturo", "example-password", nil).token(cookieName)
+	_, secret := e.token("web", u.ID)
+	with := func(base map[string]string, kv ...string) map[string]string {
+		h := map[string]string{}
+		for k, v := range base {
+			h[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			h[kv[i]] = kv[i+1]
+		}
+		return h
+	}
+	session := withCookie(cookie)
+	cases := []struct {
+		name, route, method string
+		hdr                 map[string]string
+		want                int
+	}{
+		{"cross-site POST with session", "app", "POST", with(session, "Sec-Fetch-Site", "cross-site"), 403},
+		{"same-site sibling PUT with session", "app", "PUT", with(session, "Sec-Fetch-Site", "same-site"), 403},
+		{"foreign Origin DELETE with session", "app", "DELETE", with(session, "Origin", "https://evil.example"), 403},
+		{"same-origin POST with session", "app", "POST", with(session, "Sec-Fetch-Site", "same-origin"), 200},
+		{"own Origin POST with session", "app", "POST", with(session, "Origin", e.srv.URL), 200},
+		{"trusted origin POST with session", "app", "POST", with(session, "Origin", "https://trusted.example", "Sec-Fetch-Site", "cross-site"), 200},
+		{"non-browser POST with session", "app", "POST", session, 200},
+		{"cross-site GET with session", "app", "GET", with(session, "Sec-Fetch-Site", "cross-site"), 200},
+		{"cross-site POST, anonymous", "app", "POST", map[string]string{"Sec-Fetch-Site": "cross-site"}, 200},
+		{"cross-site POST with token", "api", "POST", with(bearer(secret), "Sec-Fetch-Site", "cross-site"), 200},
+		{"cross-site POST, endpoints only", "legacy", "POST", with(session, "Sec-Fetch-Site", "cross-site"), 200},
+	}
+	for _, c := range cases {
+		before := e.downstreamHits()
+		r := e.req(c.route, c.method, "/data", "text/plain", "x", c.hdr)
+		if r.status != c.want {
+			t.Errorf("%s: status %d, want %d", c.name, r.status, c.want)
+		}
+		if reached := e.downstreamHits() != before; reached != (c.want == 200) {
+			t.Errorf("%s: reached application = %v", c.name, reached)
+		}
+	}
+	// A refused request does not end the session.
+	if r := e.req("app", "GET", "/data", "", "", session); r.echo.Headers["X-Auth-User-Id"] != u.ID {
+		t.Error("session lost after a refused cross-origin request")
 	}
 }
 

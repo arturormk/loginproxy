@@ -317,6 +317,9 @@ routes:
 	if v.Authentication != AuthOptional || len(v.Endpoint) != 4 || v.Endpoint["POST /api/logout-all"] != OpLogoutAll {
 		t.Errorf("vaultdb %+v", v)
 	}
+	if v.CrossOriginProtection != CrossOriginSessions {
+		t.Errorf("cross_origin_protection default %q", v.CrossOriginProtection)
+	}
 	if cfg.Applications["plain"].Authentication != AuthNone {
 		t.Error("app without scope should have no authentication")
 	}
@@ -353,6 +356,8 @@ func TestSessionsConfigRejects(t *testing.T) {
 		{"absolute redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"https://evil.example/\"}}\n", "same host"},
 		{"protocol-relative redirect", sessionsBase + scope + "applications: {a: {session_scope: s, authentication: required, login_redirect: \"//evil.example/\"}}\n", "same host"},
 		{"bad origin", sessionsBase + scope + "applications: {a: {session_scope: s, trusted_origins: [\"https://x.example/path\"]}}\n", "must be an origin"},
+		{"bad cross-origin protection", sessionsBase + scope + "applications: {a: {session_scope: s, cross_origin_protection: none}}\n", "must be \"sessions\" or \"endpoints\""},
+		{"cross-origin protection without scope", sessionsBase + "applications: {a: {cross_origin_protection: endpoints}}\n", "require a session_scope"},
 		{"tokens without scope", sessionsBase + "applications: {a: {access_tokens: true}}\n", "require a session_scope"},
 		{"register in admin realm", sessionsBase + scope + "applications: {a: {session_scope: s, endpoints: {register: \"POST /register\"}}}\n", "does not allow registration"},
 		{"capabilities without scope", sessionsBase + "application_api: {socket: /run/app.sock}\napplications: {a: {capabilities: [invitation.list]}}\n", "require a session_scope"},

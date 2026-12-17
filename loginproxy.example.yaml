@@ -117,9 +117,13 @@ applications:
       logout: "POST /logout"
       logout_all: "POST /logout-all"
       password: "POST /password"
-    # Other origins allowed to submit to the endpoints (cross-origin
+    # Other origins allowed to submit to the endpoints, and to send
+    # session-authenticated POST/PUT/PATCH/DELETE requests (cross-origin
     # requests are otherwise refused with 403).
     # trusted_origins: ["https://www.example.com"]
+    # sessions (default): check every session-authenticated unsafe request;
+    # endpoints: check authentication endpoints only (ADR 0014).
+    # cross_origin_protection: sessions
 
     # Accept LoginProxy access tokens (Authorization: Bearer lpt1_...)
     # issued for this application's session scope, for scripts, CLIs, AI

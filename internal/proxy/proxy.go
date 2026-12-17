@@ -65,7 +65,10 @@ type app struct {
 	loginRedirect string
 	endpoints     map[string]string
 	csrf          *http.CrossOriginProtection
-	accessTokens  bool
+	// csrfSessions extends csrf from authentication endpoints to every
+	// session-authenticated request (ADR 0014).
+	csrfSessions bool
+	accessTokens bool
 	// varsMax is the session variable limit in bytes; 0 means disabled.
 	varsMax int
 }
@@ -147,6 +150,7 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 				a.realm, _ = deps.Realms.Get(sc.Realm)
 			}
 			a.csrf = http.NewCrossOriginProtection()
+			a.csrfSessions = ac.CrossOriginProtection == config.CrossOriginSessions
 			for _, o := range ac.TrustedOrigins {
 				_ = a.csrf.AddTrustedOrigin(o) // validated by config
 			}

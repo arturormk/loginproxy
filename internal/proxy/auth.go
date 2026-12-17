@@ -66,6 +66,18 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 		return p.operation(w, r, a, fi, sess, op)
 	}
 	if sess != nil {
+		// A session cookie is ambient authority: a page on another site
+		// could make the browser send it. Unsafe methods must therefore
+		// come from the application's own origin (ADR 0014). Check
+		// allows GET, HEAD and OPTIONS, and non-browser clients.
+		if a.csrfSessions {
+			if err := a.csrf.Check(r); err != nil {
+				p.log.Warn("cross-origin session request rejected", "app", a.name, "method", r.Method,
+					"origin", r.Header.Get("Origin"), "sec_fetch_site", r.Header.Get("Sec-Fetch-Site"))
+				httpErrorMsg(w, http.StatusForbidden, "cross-origin request rejected")
+				return false
+			}
+		}
 		fi.userID, fi.sessionID, fi.credential = sess.UserID, sess.ID, protocol.CredentialSession
 		return true
 	}
