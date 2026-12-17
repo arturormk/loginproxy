@@ -136,6 +136,7 @@ Known and accepted for version 1.0:
 - **No multi-factor authentication or passkeys** (BLUEPRINT §38). A
   password is the only factor; NIST SP 800-63B suggests 15 characters
   for single-factor passwords. Set `password.min_length` accordingly.
+  Multi-factor authentication is the top priority after version 1.0.
 - **Rate limiting is per process and in memory.** It resets on restart.
   It limits each client address and each account, but not a slow password
   spray from many addresses against many accounts; alert on the failure

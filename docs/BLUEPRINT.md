@@ -1618,6 +1618,8 @@ The following are outside the initial scope:
 
 Multi-factor authentication, passkeys, recovery codes, open registration and established federation protocols may be considered after the core architecture has been validated.
 
+Multi-factor authentication is the top priority for development after version 1.0. Passkeys and recovery codes belong with it: a second factor needs a way back in when it is lost. The other features listed above come after it.
+
 These future features should not dictate unnecessary complexity in the first implementation.
 
 ## 39. Documentation deliverables
