@@ -10,7 +10,7 @@ behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0013](adr/0013-session-variables.md) and
 [ADR 0014](adr/0014-cross-origin-protection-for-sessions.md).
 
-Status: Milestone 7 (in progress). Header names are provisional until version 1.0.
+Status: Milestone 8 (version 1.0 readiness). Header names are provisional until version 1.0.
 
 ## Trust
 

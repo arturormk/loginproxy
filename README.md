@@ -97,10 +97,35 @@ make bench   # the benchmarks of docs/PERFORMANCE.md
 
 ## Try it
 
+[`loginproxy.example.yaml`](loginproxy.example.yaml) describes a real
+server: its sockets and databases are under `/run/loginproxy` and
+`/var/lib/loginproxy`, and LoginProxy refuses to run as root. To try it as
+an ordinary user, write a small configuration in a directory of your own.
+Paths in the configuration must be absolute, so the heredoc fills them in:
+
 ```sh
-./bin/refapp -listen 127.0.0.1:8081 -name demo &
-./bin/loginproxyctl config check --config loginproxy.example.yaml
-./bin/loginproxy -config loginproxy.example.yaml &
+B=$PWD/bin
+D=$(mktemp -d) && cd "$D"
+cat > demo.yaml <<EOF
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+administration: {socket: "$D/admin.sock"}
+realms: {internal: {database: "$D/internal.sqlite"}}
+sessions: {database: "$D/sessions.sqlite"}
+session_scopes:
+  main: {realm: internal, cookie: {secure: false}}   # plain HTTP: development only
+applications:
+  demo:
+    session_scope: main
+    authentication: optional
+    access_tokens: true
+    endpoints: {login: "POST /login", logout: "POST /logout"}
+routes:
+  demo: {application: demo, upstream: "http://127.0.0.1:8081"}
+EOF
+$B/loginproxy -check -config demo.yaml
+$B/refapp -listen 127.0.0.1:8081 -name demo &
+$B/loginproxy -config demo.yaml &
+sleep 1
 
 # NGINX would normally set the route header; here curl stands in for it.
 curl -H 'X-Gateway-Route: demo' -H 'X-Auth-User-Id: forged' localhost:9000/whoami
@@ -110,12 +135,13 @@ curl -i -H 'X-Gateway-Route: demo' localhost:9000/leak
 The forged identity never reaches the application, and the reserved headers
 that `/leak` sets never reach the client.
 
-To try logging in over plain HTTP, set `cookie: {secure: false}` on the
-`main` scope. Without it, browsers and curl keep the `__Host-` cookie only
-for HTTPS. Then create an account and log in:
+`cookie: {secure: false}` lets the session cookie work over plain HTTP;
+without it, browsers and curl keep the `__Host-` cookie only for HTTPS, and
+`loginproxy -check` warns about it. Create an account and log in:
 
 ```sh
-loginproxyctl user create --realm internal arturo
+export LOGINPROXY_ADMIN_SOCKET=$D/admin.sock
+$B/loginproxyctl user create --realm internal arturo   # prompts twice for a password
 curl -c jar -H 'X-Gateway-Route: demo' \
      --data 'username=arturo&password=...' localhost:9000/login
 curl -b jar -H 'X-Gateway-Route: demo' localhost:9000/whoami
