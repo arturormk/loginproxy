@@ -68,6 +68,16 @@ events, then the operator's view: audit records with request IDs and no
 secrets, metrics, readiness, a verified backup and audit-file rotation.
 Run it with the binaries you deploy.
 
+When Node 22+ and Chrome are installed (`CHROME` names another binary), it
+also runs `examples/deployment/passkeys.mjs`: headless Chrome with a
+WebAuthn virtual authenticator, set up through the DevTools protocol,
+uses the reference app's pages through a second LoginProxy on localhost.
+It enrolls a passkey, signs in with it as the second step and
+passwordless (from autofill and from a button), changes the password with
+it and is refused removal of its last factor. That exercises the helper
+script LoginProxy serves, which no Go test runs. Without them the check
+prints a `skip` line.
+
 systemd behaviour (`Type=notify`, watchdog) was checked with
 `systemd-run --user -p Type=notify -p WatchdogSec=4s bin/loginproxy …`;
 `internal/sdnotify` tests the protocol itself.

@@ -9,7 +9,8 @@ behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0012](adr/0012-application-api.md),
 [ADR 0013](adr/0013-session-variables.md) and
 [ADR 0014](adr/0014-cross-origin-protection-for-sessions.md); multi-factor
-authentication in [ADR 0020](adr/0020-multi-factor-authentication-totp.md).
+authentication in [ADR 0020](adr/0020-multi-factor-authentication-totp.md);
+passkeys in [ADR 0022](adr/0022-passkeys.md).
 
 Status: Milestone 8 (version 1.0 readiness). Header names are provisional until version 1.0.
 
@@ -152,8 +153,9 @@ The forwarded request carries:
 |---|---|
 | `X-Auth-Operation` | `login`, `logout`, `logout_all`, `password`, `register` |
 | `X-Auth-Result` | `success` or `failure`; `pending` in realms with [multi-factor authentication](#multi-factor-authentication) |
-| `X-Auth-Pending` | with `pending`: `totp` or `totp_enrollment` |
-| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy`, `invalid_invitation`, `username_unavailable`, `invalid_username`; with MFA also `invalid_code`, `pending_expired`, `enrollment_closed` |
+| `X-Auth-Pending` | with `pending`: `totp` or `totp_enrollment`; with [passkeys](#passkeys) also `second_factor` or `factor_enrollment` |
+| `X-Auth-Factors` | with `pending`, the factors the step accepts: `totp`, `passkey` or `totp,passkey` |
+| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy`, `invalid_invitation`, `username_unavailable`, `invalid_username`; with MFA also `invalid_code`, `pending_expired`, `enrollment_closed`; with passkeys `invalid_passkey` |
 | `X-Auth-Result-Detail` | for `password_policy`: `too_short`, `too_long`, `blank`, `same_as_username`, `invalid_characters`, `invalid_encoding`; for `invalid_username`: `too_short`, `too_long`, `invalid_characters` |
 | `X-Auth-Ended-Session-Id`, `X-Auth-Ended-User-Id` | on logout: the session that ended |
 | `X-Auth-Invitation-Id` | on successful registration: the UUID of the invitation used (never its token) |
@@ -182,10 +184,10 @@ there is a third value, `pending`.
 
 | Operation | Credential fields (removed) |
 |---|---|
-| `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`); with MFA also `otp`, `recovery_code` |
+| `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`); with MFA also `otp`, `recovery_code`; with passkeys `passkey` |
 | `logout`, `logout_all` | none; the body may be empty |
-| `password` | `current_password`, `new_password` (strings); with MFA also `otp` |
-| `register` | `username`, `password`, `invitation` (strings); `remember` (as for login) |
+| `password` | `current_password`, `new_password` (strings); with MFA also `otp`, or `passkey` |
+| `register` | `username`, `password`, `invitation` (strings); `remember` (as for login); with MFA `otp`, or `passkey` |
 
 ### login
 
@@ -335,7 +337,7 @@ Authenticator or Synology Secure SignIn. Access tokens are unaffected.
 | `X-Auth-Result` | adds `pending`: the login is not finished, and no session exists yet |
 | `X-Auth-Pending` | with `pending`: `totp` (ask for a code) or `totp_enrollment` (show the enrollment page) |
 | `X-Auth-Result-Reason` | adds `invalid_code`, `pending_expired`, `enrollment_closed`; and `invalid_invitation` for `login` |
-| `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code); `token` or `key` for access tokens |
+| `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code), `pop` (a [passkey](#passkeys)); `token` or `key` for access tokens |
 | `X-Auth-Recovery-Codes` | `available` on the success that completes an enrollment |
 
 | Operation | Credential fields added (removed before forwarding) |
@@ -449,6 +451,122 @@ browser. Your application's server never receives it.
 
 In `password+totp` realms the `password` operation also requires `otp`.
 Without a valid code, the operation fails with `invalid_code`.
+
+## Passkeys
+
+The protocol decided in [ADR 0022](adr/0022-passkeys.md). Passkeys
+(WebAuthn) cannot be phished: the browser binds each response to the
+page's origin, and the authenticator uses a passkey only for the domain it
+was created for. As with codes, applications never see or verify them.
+The reference app (`examples/refapp`, run with `-passkey /.auth/passkey`
+and `-passwordless`) has every page this section asks for.
+
+### Configuration
+
+```yaml
+realms:
+  internal:
+    authentication: password+totp
+    passkeys: {enabled: true, passwordless: true}
+session_scopes:
+  main:
+    realm: internal
+    passkeys:
+      rp_id: example.org                    # never change it: every passkey is bound to it
+      rp_name: "Example Corp"               # default: the TOTP issuer, or the realm's name
+      origins: ["https://app.example.org"]  # default: https://<rp_id>
+applications:
+  app:
+    endpoints: {passkey: "POST /.auth/passkey"}
+```
+
+- In `password+totp` realms a passkey can replace the code in the second
+  step. With `passwordless`, a passkey alone also signs in.
+- In `password` and `totp` realms passkeys are only for passwordless
+  sign-in, so `passwordless: true` is required.
+- Every origin must be `https://` (or `http://localhost`), on the RP ID or
+  a subdomain of it.
+
+### The `passkey` endpoint and the helper script
+
+LoginProxy answers this endpoint itself; nothing is forwarded.
+
+- `GET /path` serves the helper script. Include it in the pages that use
+  passkeys: `<script src="/.auth/passkey"></script>`. It defines
+  `LoginProxyPasskey`:
+
+  | Function | Does |
+  |---|---|
+  | `signIn(form, {conditional})` | sign in with a passkey: the second step of the pending login, or a passwordless login. With `conditional: true` it waits for the user to pick a passkey in the autofill of a field with `autocomplete="username webauthn"`; it resolves `false` where the browser cannot |
+  | `enroll(form)` | create a passkey as the factor of a pending enrollment |
+  | `add(name)` | add a passkey from a signed-in session; resolves to the passkey |
+  | `passwordProof()` | resolves to the value to send as `passkey` with a password change |
+  | `list()`, `rename(id, name)`, `remove(id)` | manage the signed-in user's passkeys |
+  | `supported()` | whether the browser can use passkeys |
+
+  `signIn` and `enroll` post a **new form** to `form`'s action. It carries
+  the form's other fields, such as `next` or the application's own CSRF
+  token, and the passkey, but never `username`, `password`, `otp`,
+  `recovery_code` or `invitation`. `remember` is carried only in a
+  passwordless sign-in. The others reject with a `PasskeyError`, whose
+  `reason` is the endpoint's error code.
+
+- `POST /path` takes `{"action": …}`, and answers JSON with
+  `Cache-Control: no-store`. The helper uses it; applications need not.
+
+  | Action | Requires | Answer |
+  |---|---|---|
+  | `login_options` | nothing, or a pending second step | `{"mode": "passwordless"` or `"second_factor", "publicKey": {…}}`; 409 `no_ceremony` if neither applies |
+  | `enroll_options` | a pending `factor_enrollment` | `{"mode": "enrollment", "publicKey": {…}}` |
+  | `password_options` | a session | options for the `password` operation |
+  | `add_options`, `add` (`credential`, `name`) | a recent session | options; then the new passkey, 201 |
+  | `list` | a session | `{"passkeys": [{id, name, rp_id, synced, created_at, last_used_at, …}]}` |
+  | `rename` (`id`, `name`) | a session | the passkey |
+  | `remove` (`id`) | a recent session | 204; 409 `last_factor` when a realm that requires a factor would be left without one. Ends the account's other sessions |
+
+  `publicKey` is standard WebAuthn JSON, for
+  `PublicKeyCredential.parseCreationOptionsFromJSON` and
+  `parseRequestOptionsFromJSON`. Without a session the answer is 401
+  `unauthenticated`.
+
+- **A recent session** comes from a login in the last 10 minutes. An older
+  one gets 403 `reauthentication_required`: send the user through the
+  login page, then back. A stolen session older than that cannot add or
+  remove passkeys.
+
+### Login with a passkey
+
+The `login` endpoint takes a new credential field, `passkey`: the JSON of
+the browser's `PublicKeyCredential`, as a string. It is sent alone,
+except for `remember` in a passwordless login; with `username`,
+`password`, `otp`, `recovery_code` or `invitation` the request is
+rejected with 400.
+
+| Situation | Result |
+|---|---|
+| **Passwordless** | success with `X-Auth-Methods: pop`. The passkey must verify its user (PIN or biometrics), so `pop` alone is two factors. Any failure is `failure / invalid_credentials`, as for passwords: nothing tells which accounts exist |
+| **Second step**, after a correct password | `X-Auth-Pending: second_factor` when the account has passkeys, with `X-Auth-Factors: passkey` or `totp,passkey`. Offer the factors listed. Success gives `pwd,pop`; a passkey that does not verify gives `failure / invalid_passkey` and counts as a wrong code. Accounts without passkeys still get `X-Auth-Pending: totp` |
+| **Enrollment**, in realms with passkeys | `X-Auth-Pending: factor_enrollment` with `X-Auth-Factors: totp,passkey` replaces `totp_enrollment`. Offer both: the QR code and its first code as before, or `LoginProxyPasskey.enroll`. It works the same way for forced enrollment, enrollment invitations, recovery codes and registration (posted to `register`) |
+
+An application written before passkeys treats `second_factor` and
+`factor_enrollment` as unknown pending stages, that is, as not signed in.
+It fails safe, and its users keep using codes; accounts get passkeys only
+through an application that offers them.
+
+As with codes, keep a hidden field saying which page posted, and another
+with the factors: a failure carries no `X-Auth-Pending` or
+`X-Auth-Factors`. The helper forwards both.
+
+An enrollment reached with a recovery code or an enrollment invitation
+replaces **all** the account's factors: the authenticator app, every
+passkey and the recovery codes.
+
+### Password change
+
+In `password+totp` realms with passkeys, the `password` operation takes
+`passkey` (from `LoginProxyPasskey.passwordProof()`) instead of `otp`.
+Sending both is rejected with 400; a passkey that does not verify gives
+`failure / invalid_passkey`.
 
 ## Session variables
 

@@ -244,6 +244,47 @@ holds "enrollments audited" audit_has '"event":"auth.mfa_enrolled"'
 holds "no secrets, codes or invitations in the logs" bash -c \
     "! grep -qF -e '$SECRET' -e '$KSECRET' -e '$INV' -e '$CODE' '$D/audit.log' '$D/lp.log'"
 
+# Passkeys in a real browser (ADR 0022): a second LoginProxy over TCP on
+# localhost, which browsers treat as a secure origin, in front of the
+# reference app with passkeys; headless Chrome with a virtual
+# authenticator plays the user. Skipped without Node 22+ and Chrome.
+CHROME=${CHROME:-$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)}
+if [ -n "$CHROME" ] && command -v node >/dev/null && node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)'; then
+    PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
+    cat > "$D/pk.yaml" <<EOF
+server: {listen: "127.0.0.1:$PORT", trusted_ingress: ["127.0.0.1"]}
+administration: {socket: "$D/run/admin-pk.sock"}
+audit: {file: "$D/audit-pk.log"}
+mfa: {key_file: "$D/mfa.key"}
+realms:
+  keys: {database: "$D/keys.sqlite", authentication: password+totp, totp: {issuer: "Check"},
+         passkeys: {enabled: true, passwordless: true}}
+sessions: {database: "$D/sessions-pk.sqlite"}
+session_scopes:
+  keys: {realm: keys, cookie: {secure: false}, passkeys: {rp_id: localhost, origins: ["http://localhost:$PORT"]}}
+applications:
+  keys:
+    session_scope: keys
+    endpoints: {login: "POST /login", logout: "POST /logout", password: "POST /password",
+                mfa_setup: "GET /mfa/setup", passkey: "POST /.auth/passkey"}
+routes:
+  keys: {application: keys, upstream: "unix:$D/run/keys.sock"}
+EOF
+    "$BIN/loginproxy" -config "$D/pk.yaml" >"$D/lp-pk.log" 2>&1 & pids+=($!)
+    "$BIN/refapp" -listen "unix:$D/run/keys.sock" -name keys -auth password+totp -passkey /.auth/passkey \
+        -passwordless >>"$D/app.log" 2>&1 & pids+=($!)
+    for _ in $(seq 100); do [ -S "$D/run/admin-pk.sock" ] && [ -S "$D/run/keys.sock" ] && break; sleep 0.1; done
+    echo 'correct-horse-battery' | LOGINPROXY_ADMIN_SOCKET=$D/run/admin-pk.sock \
+        "$BIN/loginproxyctl" user create --realm keys dana --password-stdin >/dev/null
+    if ! node "$(dirname "$0")/passkeys.mjs" "http://localhost:$PORT" keys dana correct-horse-battery "$CHROME"; then
+        fail=1; echo "--- loginproxy (passkeys) log"; tail -20 "$D/lp-pk.log"
+    fi
+    holds "passkey enrollment and logins audited" bash -c \
+        "grep -q 'auth.mfa_enrolled.*passkey' '$D/audit-pk.log' && grep -q 'methods.\{1,4\}pop' '$D/audit-pk.log'"
+else
+    echo "skip  passkeys in a browser: needs Node 22+ and Chrome (set CHROME)"
+fi
+
 B=$(ctl backup create --keep 3)
 holds "backup made" test -f "$B/manifest.json"
 holds "  ...and verifies" bash -c "$BIN/loginproxyctl backup verify $B >/dev/null"

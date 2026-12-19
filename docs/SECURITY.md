@@ -137,8 +137,8 @@ Known and accepted for version 1.0:
 - **Multi-factor authentication is opt-in per realm** (ADR 0020). In
   realms with `authentication: password` a password is the only factor;
   NIST SP 800-63B suggests 15 characters for single-factor passwords. Set
-  `password.min_length` accordingly, or use `password+totp`. Passkeys are
-  not supported yet.
+  `password.min_length` accordingly, or use `password+totp`, or passkeys
+  (ADR 0022).
 - **Code-only realms (`authentication: totp`) have one factor:** the
   phone. A six-digit code is guessable only through the persistent
   lockout (about one guess a day after the first few), but whoever holds
@@ -146,7 +146,20 @@ Known and accepted for version 1.0:
   low-risk applications, or where a password is impractical; prefer
   `password+totp`.
 - **TOTP codes can be phished,** like passwords: a fake login page can
-  relay a code within its 30 seconds. Only passkeys would prevent that.
+  relay a code within its 30 seconds. Passkeys cannot be relayed (the
+  browser binds each response to the page's origin, which LoginProxy
+  checks against the configuration), but a user who can still choose a
+  password and a code can still be phished that way. Realms that allow
+  only passkeys are not supported yet.
+- **Passkeys trust the browser and the authenticator.** Attestation is
+  not checked, so any authenticator, including a synced one, is
+  accepted; a passkey is as safe as the account (Apple, Google, a
+  password manager) it syncs through. The `passkey` endpoint's helper
+  script runs in the application's pages: a cross-site scripting flaw in
+  an application lets an attacker use the session as the application
+  could, but never read a passkey. A session from a login in the last
+  10 minutes can add and remove passkeys; one stolen in that window can
+  add the attacker's.
 - **Rate limiting is per process and in memory.** It resets on restart.
   It limits each client address and each account, but not a slow password
   spray from many addresses against many accounts; alert on the failure

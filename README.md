@@ -35,6 +35,9 @@ decisions made during implementation.
 >   authenticator app such as Microsoft Authenticator, or a code alone;
 >   self-service enrollment by QR code, recovery codes, enrollment
 >   invitations and a persistent lockout
+> - passkeys: as the second step, or alone for passwordless sign-in, with
+>   a browser helper script served by LoginProxy and self-service
+>   management
 > - an application API through which applications create and manage
 >   their own invitations, using capabilities and application keys
 > - per-application session variables, forwarded in a header and changed

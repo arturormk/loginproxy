@@ -54,6 +54,8 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8081", `"host:port" or "unix:/path"`)
 	name := flag.String("name", "refapp", "name shown in responses, to tell instances apart")
 	auth := flag.String("auth", authPassword, "the realm's authentication: password, password+totp or totp")
+	passkey := flag.String("passkey", "", "path of LoginProxy's passkey endpoint, to offer passkeys (ADR 0022)")
+	passwordless := flag.Bool("passwordless", false, "offer sign-in with a passkey alone (needs -passkey)")
 	flag.Parse()
 	switch *auth {
 	case authPassword, authPasswordTOTP, authTOTP:
@@ -62,7 +64,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	app := &app{name: *name, auth: *auth}
+	app := &app{name: *name, auth: *auth, passkey: *passkey, passwordless: *passwordless}
 	mux.HandleFunc("/", app.index)
 	mux.HandleFunc("/whoami", app.whoami)
 	mux.HandleFunc("/headers", app.headers)
@@ -111,9 +113,11 @@ func logRequests(h http.Handler) http.Handler {
 }
 
 type app struct {
-	name     string
-	auth     string
-	profiles profiles
+	name         string
+	auth         string
+	passkey      string // LoginProxy's passkey endpoint, or empty
+	passwordless bool
+	profiles     profiles
 }
 
 type identity struct {
@@ -123,7 +127,7 @@ type identity struct {
 	SessionID      string `json:"session_id,omitempty"`
 	Credential     string `json:"credential,omitempty"` // session or access_token
 	UserKind       string `json:"user_kind,omitempty"`  // person or service
-	Methods        string `json:"methods,omitempty"`    // pwd, otp, rec, token, key
+	Methods        string `json:"methods,omitempty"`    // pwd, otp, rec, pop, token, key
 	Host           string `json:"host"`
 	ForwardedFor   string `json:"forwarded_for,omitempty"`
 	ForwardedProto string `json:"forwarded_proto,omitempty"`

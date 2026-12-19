@@ -1,6 +1,6 @@
 # ADR 0022 — Passkeys
 
-- Status: accepted
+- Status: accepted; implemented
 - Date: 2026-12-19
 
 ## Context

@@ -44,8 +44,11 @@ local API callers.
 | `auth.logout`, `auth.logout_all` | success, failure, refused, error | `sessions_revoked` for logout_all |
 | `auth.password` | success, failure, refused, error | failure: `unauthenticated`, `invalid_credentials` (with `detail`), `invalid_code` (with `detail`), `password_policy` (with `detail`); refused: `mfa_locked`; success: `sessions_revoked` (other sessions) |
 | `auth.login` with MFA | success, failure, refused | failure: `invalid_code` (`detail`: `wrong_code`, `replay`, `invalid_code`, `wrong_recovery_code`; `attempts_left`), `pending_expired`, `enrollment_closed`; refused: `mfa_locked` (`retry_after`); success adds `methods`, and `sessions_revoked` when the login replaced the authenticator |
-| `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp` or `totp_enrollment`), `operation` |
-| `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id` |
+| `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp`, `totp_enrollment`, `second_factor` or `factor_enrollment`), `operation` |
+| `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id`; `factor` (`totp` or `passkey`) and `replaced` for enrollments |
+| `auth.login` with passkeys | success, failure | `factor=passkey`; failure: `invalid_credentials` (passwordless) or `invalid_passkey` (second step, with `attempts_left`), `detail`: `malformed`, `invalid_challenge`, `unknown_passkey`, `wrong_user`, `wrong_user_handle`, `bad_signature`, `wrong_origin`, `cross_origin`, `wrong_rp`, `not_present`, `not_verified`, `counter_regressed`, `disabled`, `service_account`; success: `passkey_id`, `methods` (ADR 0022) |
+| `auth.passkey_added`, `auth.passkey_renamed`, `auth.passkey_removed` | success, failure, refused | `passkey_id`, `session_id`; `synced` when added; `sessions_revoked` (other sessions) when removed; failure: `invalid_passkey` (with `detail`), `passkey_taken`, `too_many_passkeys`; refused: `last_factor` |
+| `auth.passkey` | refused, error | refused: `reason=reauthentication_required` and `action`, for a session older than 10 minutes; error: `step` |
 | `auth.mfa_setup` | success | `format`: what the setup endpoint showed (never the content) |
 | `auth.key_login` | success, failure, refused, error | failure: `invalid_challenge`, or `invalid_credentials` with `detail` `malformed_signature`, `unsupported_key`, `bad_signature`, `wrong_namespace`, `unknown_key`, `unknown_user`, `disabled` or `not_service_account`, plus `fingerprint` or `key_id` when known and `lockout` when a lockout began; success: `user_id`, `key_id`, `fingerprint`, `token_id` (ADR 0021) |
 | `auth.login` and `auth.register` with invitations | failure | `invalid_invitation` (`detail`: as for registration, or `not_enrollment`, `not_registration`, `wrong_user`, `disabled`) |
@@ -58,7 +61,7 @@ local API callers.
 | `request.cross_origin` | refused | `method`, `origin`, `sec_fetch_site`, `upgrade`, `operation` (ADR 0014) |
 | `request.rejected` | refused | `reason`: `ambiguous_route`, `dot_segments`, `ambiguous_authorization` |
 | `request.untrusted_peer` | refused | `peer`: a TCP peer outside `trusted_ingress` |
-| `admin.user.create`, `admin.user.rename`, `admin.user.status`, `admin.user.password`, `admin.user.delete`, `admin.user.sessions.revoke`, `admin.user.tokens.revoke`, `admin.session.revoke`, `admin.token.create`, `admin.token.revoke`, `admin.invitation.create`, `admin.invitation.revoke`, `admin.application_key.create`, `admin.application_key.revoke`, `admin.key.add`, `admin.key.remove`, `admin.backup.create` | success, failure, error | `error_code` on failure |
+| `admin.user.create`, `admin.user.rename`, `admin.user.status`, `admin.user.password`, `admin.user.delete`, `admin.user.sessions.revoke`, `admin.user.tokens.revoke`, `admin.session.revoke`, `admin.token.create`, `admin.token.revoke`, `admin.invitation.create`, `admin.invitation.revoke`, `admin.application_key.create`, `admin.application_key.revoke`, `admin.key.add`, `admin.key.remove`, `admin.user.passkey.remove`, `admin.backup.create` | success, failure, error | `error_code` on failure |
 | `appapi.invitation.create`, `appapi.invitation.revoke`, `appapi.session.variables.patch` | success, failure | `application`, `key_id` |
 | `appapi.auth` | refused | `reason`: `invalid_key`, `not_configured`, `capability_required` |
 | `service.start` | success | `version`, `config_sha256`, `pid` |
@@ -290,6 +293,48 @@ A reset deletes the authenticator and recovery codes, ends the account's
 sessions and any login in progress, and reopens enrollment. In code-only
 realms it always prints an enrollment invitation. Administrators never
 see a secret or a recovery code.
+
+## Passkeys
+
+Passkeys ([ADR 0022](adr/0022-passkeys.md), docs/PROTOCOL.md) let users
+sign in in a way that cannot be phished: as the second step after the
+password, or alone in realms that allow it. To turn them on:
+
+1. Have `mfa.key_file` (above): passkeys share the recovery codes.
+2. Configure the realm, and the relying party of each of its scopes:
+
+   ```yaml
+   realms:
+     internal:
+       authentication: password+totp
+       passkeys: {enabled: true, passwordless: true}
+   session_scopes:
+     main:
+       realm: internal
+       passkeys: {rp_id: example.org, origins: ["https://app.example.org"]}
+   ```
+
+   **Choose `rp_id` once.** Every passkey is bound to it: changing it later
+   makes every registered passkey useless, and users must enroll again.
+   Use the registrable domain shared by the applications (`example.org`)
+   rather than one host, so a passkey works across them. Two scopes of a
+   realm with the same `rp_id` share its passkeys.
+3. Give the realm's applications `endpoints.passkey` and pages that use
+   it; `examples/refapp` shows each one. Applications that do not offer
+   passkeys keep working, and their users keep using codes.
+
+Passkeys never replace recovery codes. In realms that require a second
+factor, users cannot remove their last one themselves.
+
+| Situation | Command |
+|---|---|
+| Which passkeys does the account have? | `loginproxyctl user passkey list --realm R NAME` (also in `user mfa status`) |
+| A device with a passkey is lost | `user passkey remove --realm R NAME PASSKEY_ID`: removes it and ends the account's sessions and logins in progress. The user can also do it, from a fresh login on the account page |
+| Every device is lost, with the recovery codes | `user mfa reset`, as for authenticator apps: it removes the passkeys too |
+
+An enrollment reached with a recovery code or an enrollment invitation
+replaces all of the account's factors: its authenticator app, every
+passkey and its recovery codes.
 
 ## Upgrades and database migrations
 

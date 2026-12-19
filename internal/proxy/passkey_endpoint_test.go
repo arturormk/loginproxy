@@ -166,8 +166,21 @@ func TestPasskeyManagement(t *testing.T) {
 	if rep := b.post(pkPath, `{"action":"rename","id":"`+added.ID+`","name":"Work phone"}`); rep.status != 200 || !strings.Contains(rep.raw, "Work phone") {
 		t.Errorf("rename: %d %s", rep.status, rep.raw)
 	}
+	elsewhere := &browser{e: e, route: "app"}
+	elsewhere.post("/login", `{"username":"ana","password":"example-password"}`)
+	_, ch2 := elsewhere.options("login_options")
+	if rep := elsewhere.post("/login", passkeyBody("passkey", pk.Assert(ch2, nil))); result(rep) != "success" {
+		t.Fatalf("second browser: %v", rep.echo.Headers)
+	}
 	if rep := b.post(pkPath, `{"action":"remove","id":"`+added.ID+`"}`); rep.status != 204 {
 		t.Errorf("remove: %d %s", rep.status, rep.raw)
+	}
+	// Other sessions end; this one continues.
+	if rep := elsewhere.send("GET", "/page", "", ""); rep.echo.Headers[protocol.HeaderUserID] != "" {
+		t.Errorf("other session survived a passkey removal")
+	}
+	if rep := b.send("GET", "/page", "", ""); rep.echo.Headers[protocol.HeaderUserID] == "" {
+		t.Errorf("the removing session ended")
 	}
 	if rep := b.post(pkPath, `{"action":"remove","id":"`+listed.Passkeys[0].ID+`"}`); rep.status != 409 || !strings.Contains(rep.raw, "last_factor") {
 		t.Errorf("remove last factor: %d %s", rep.status, rep.raw)

@@ -391,7 +391,16 @@ func (p *Proxy) removePasskey(w http.ResponseWriter, r *http.Request, a *app, fi
 	case err != nil:
 		return p.passkeyUnavailable(w, r, fi, "remove passkey", err)
 	}
-	p.audit(r, fi, "auth.passkey_removed", audit.Success, append(attrs, "passkey_id", pk.ID)...)
+	// As after a password change, the account's other sessions and logins
+	// in progress end: one may have been started with this passkey, on a
+	// lost device. This session continues.
+	n, err := p.sessions.RevokeUser(r.Context(), sess.Realm, sess.UserID, sess.ID, session.ReasonPasskeyRemoved)
+	if err != nil {
+		// The passkey is gone; the failure is reported, not hidden.
+		p.log.Error("could not end the other sessions after a passkey was removed",
+			"app", a.name, "user_id", sess.UserID, "err", err)
+	}
+	p.audit(r, fi, "auth.passkey_removed", audit.Success, append(attrs, "passkey_id", pk.ID, "sessions_revoked", n)...)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 	return false

@@ -24,6 +24,7 @@ const (
 	headerPending      = "X-Auth-Pending"
 	headerRecovery     = "X-Auth-Recovery-Codes"
 	headerMethods      = "X-Auth-Methods"
+	headerFactors      = "X-Auth-Factors"
 )
 
 // Realm authentication modes (ADR 0020), set with -auth so the forms match
@@ -44,14 +45,27 @@ label{display:block;margin:.6rem 0}input[type=text],input[type=password]{width:1
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
 {{if .Message}}<p class="ok">{{.Message}}</p>{{end}}
 {{if eq .Form "login"}}
-<form method="post" action="/login">
+<form method="post" action="/login" id="login">
 <input type="hidden" name="next" value="{{.Next}}">
-<label>Username <input type="text" name="username" autocomplete="username" required></label>
+<label>Username <input type="text" name="username" autocomplete="{{if .Passwordless}}username webauthn{{else}}username{{end}}" required></label>
 {{if .CodeOnly}}<label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required></label>
 {{else}}<label>Password <input type="password" name="password" autocomplete="current-password" required></label>{{end}}
 <label><input type="checkbox" name="remember" value="on"> Keep me signed in</label>
 <button>Sign in</button>
 </form>
+{{if .Passwordless}}<p><button type="button" id="passkey-signin">Sign in with a passkey</button></p>
+<script src="{{.Passkey}}"></script>
+<script>
+// A passkey alone signs in (ADR 0022). LoginProxyPasskey posts it to the
+// form's action with the form's other fields, such as next and remember.
+(function () {
+  const form = document.getElementById("login");
+  const failed = (e) => { if (e.name !== "AbortError" && e.name !== "NotAllowedError") alert("Passkey sign-in failed: " + e.message); };
+  document.getElementById("passkey-signin").onclick = () => LoginProxyPasskey.signIn(form).catch(failed);
+  // Offer passkeys in the username field's autofill, where the browser can.
+  LoginProxyPasskey.signIn(form, { conditional: true }).catch(() => {});
+})();
+</script>{{end}}
 {{if .CodeOnly}}<details><summary>Lost your authenticator?</summary>
 <form method="post" action="/login">
 <input type="hidden" name="next" value="{{.Next}}">
@@ -60,14 +74,23 @@ label{display:block;margin:.6rem 0}input[type=text],input[type=password]{width:1
 <button>Use recovery code</button>
 </form></details>{{end}}
 {{else if eq .Form "code"}}
-<form method="post" action="/login">
-<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code">
+{{if .HasTOTP}}<form method="post" action="/login">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code"><input type="hidden" name="factors" value="{{.Factors}}">
 <label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" autofocus required></label>
 <button>Continue</button>
+</form>{{end}}
+{{if .HasPasskey}}<form method="post" action="/login" id="passkey-step">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code"><input type="hidden" name="factors" value="{{.Factors}}">
+<p><button type="button" id="passkey-continue">{{if .HasTOTP}}Use a passkey instead{{else}}Continue with your passkey{{end}}</button></p>
 </form>
-<details><summary>Lost your authenticator?</summary>
+<script src="{{.Passkey}}"></script>
+<script>
+document.getElementById("passkey-continue").onclick = () =>
+  LoginProxyPasskey.signIn(document.getElementById("passkey-step")).catch((e) => alert("Passkey failed: " + e.message));
+</script>{{end}}
+<details><summary>Lost your {{if .HasTOTP}}authenticator{{else}}passkey{{end}}?</summary>
 <form method="post" action="/login">
-<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code"><input type="hidden" name="factors" value="{{.Factors}}">
 <label>Recovery code <input type="text" name="recovery_code" autocomplete="off" required></label>
 <button>Use recovery code</button>
 </form></details>
@@ -77,11 +100,18 @@ Synology Secure SignIn, then enter the code it shows.</p>
 <p><img src="/mfa/setup" alt="QR code" width="220" height="220"></p>
 <p><a id="otpauth" href="#" hidden>Open in your authenticator app</a>
 · <a href="/mfa/setup?format=text" target="_blank" rel="noopener">Can't scan? Show the key</a></p>
-<form method="post" action="{{.Action}}">
-<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="enroll">
+<form method="post" action="{{.Action}}" id="enroll">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="enroll"><input type="hidden" name="factors" value="{{.Factors}}">
 <label>Code from the app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" autofocus required></label>
 <button>Confirm</button>
 </form>
+{{if .HasPasskey}}<p>Or, instead of an authenticator app:
+<button type="button" id="passkey-enroll">Create a passkey</button></p>
+<script src="{{.Passkey}}"></script>
+<script>
+document.getElementById("passkey-enroll").onclick = () =>
+  LoginProxyPasskey.enroll(document.getElementById("enroll")).catch((e) => alert("Passkey failed: " + e.message));
+</script>{{end}}
 <script>
 // On a phone, the otpauth: link opens the authenticator app directly.
 fetch("/mfa/setup?format=uri").then(r => r.ok ? r.text() : "").then(u => {
@@ -115,9 +145,62 @@ if (location.hash.length > 1) {
 <form method="post" action="/password">
 <label>Current password <input type="password" name="current_password" autocomplete="current-password" required></label>
 <label>New password <input type="password" name="new_password" autocomplete="new-password" required></label>
-{{if .MFA}}<label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required></label>{{end}}
+{{if .MFA}}<label id="otp-label">Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required></label>{{end}}
 <button>Change password</button>
+{{if and .MFA .Passkey}}<button type="button" id="password-passkey">Change password, confirming with a passkey</button>{{end}}
 </form>
+{{if .Passkey}}<h2>Passkeys</h2>
+<ul id="passkeys"><li>Loading…</li></ul>
+<form id="add-passkey"><label>Name <input type="text" name="name" placeholder="e.g. Laptop"></label>
+<button>Add a passkey</button></form>
+<p id="passkey-message"></p>
+<script src="{{.Passkey}}"></script>
+<script>
+(function () {
+  const P = LoginProxyPasskey, list = document.getElementById("passkeys"), msg = document.getElementById("passkey-message");
+  const say = (e) => {
+    if (e.reason === "reauthentication_required") {
+      msg.innerHTML = 'For your security, <a href="/login?next=%2Faccount">sign in again</a> to change your passkeys.';
+    } else if (e.reason === "last_factor") {
+      msg.textContent = "This is your last way to confirm sign-ins; add another before removing it.";
+    } else if (e.name !== "NotAllowedError") {
+      msg.textContent = "Passkey error: " + (e.reason || e.message);
+    }
+  };
+  async function refresh() {
+    list.textContent = "";
+    for (const p of await P.list()) {
+      const li = document.createElement("li");
+      li.textContent = p.name + (p.synced ? " (synced)" : "") + ", last used " + (p.last_used_at || "never") + " ";
+      const rm = document.createElement("button");
+      rm.textContent = "Remove";
+      rm.onclick = () => P.remove(p.id).then(refresh, say);
+      li.appendChild(rm);
+      list.appendChild(li);
+    }
+    if (!list.firstChild) list.innerHTML = "<li>None yet.</li>";
+  }
+  document.getElementById("add-passkey").onsubmit = (ev) => {
+    ev.preventDefault();
+    P.add(ev.target.name.value).then(() => { msg.textContent = "Passkey added."; ev.target.reset(); return refresh(); }, say);
+  };
+  const pw = document.getElementById("password-passkey");
+  if (pw) pw.onclick = async () => {
+    const form = pw.form;
+    if (!form.reportValidity || form.current_password.reportValidity() && form.new_password.reportValidity()) {
+      try {
+        const proof = await P.passwordProof();
+        document.getElementById("otp-label").remove();
+        const input = document.createElement("input");
+        input.type = "hidden"; input.name = "passkey"; input.value = proof;
+        form.appendChild(input);
+        form.submit();
+      } catch (e) { say(e); }
+    }
+  };
+  refresh().catch(say);
+})();
+</script>{{end}}
 <form method="post" action="/logout-all"><button>Sign out everywhere</button></form>
 {{else if eq .Form "register"}}
 <form method="post" action="/register">
@@ -146,11 +229,24 @@ type authPage struct {
 	// started the flow.
 	Action        string
 	MFA, CodeOnly bool
+	// Passkey is the path of LoginProxy's passkey endpoint, empty without
+	// passkeys (ADR 0022); Passwordless offers sign-in with a passkey alone.
+	Passkey      string
+	Passwordless bool
+	// Factors is X-Auth-Factors of the pending step: totp, passkey or both.
+	Factors string
+}
+
+// HasTOTP and HasPasskey say which factors the pending step accepts.
+func (p authPage) HasTOTP() bool { return p.Factors == "" || strings.Contains(p.Factors, "totp") }
+func (p authPage) HasPasskey() bool {
+	return p.Passkey != "" && strings.Contains(p.Factors, "passkey")
 }
 
 func (a *app) render(w http.ResponseWriter, status int, p authPage) {
 	p.App = a.name
 	p.MFA, p.CodeOnly = a.auth != authPassword, a.auth == authTOTP
+	p.Passkey, p.Passwordless = a.passkey, a.passkey != "" && a.passwordless
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_ = authTmpl.Execute(w, p)
@@ -193,6 +289,7 @@ var loginMessages = map[string]string{
 	"pending_expired":     "Your sign-in took too long. Please start again.",
 	"enrollment_closed":   "Your account must have an authenticator, and the time to add one has passed. Please contact an administrator.",
 	"invalid_invitation":  "This enrollment code is not valid. It may have expired or already been used.",
+	"invalid_passkey":     "That passkey could not be used. Try again, or choose another way.",
 }
 
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
@@ -217,9 +314,9 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 		if msg == "" || reason == "invalid_credentials" && a.auth == authTOTP {
 			msg = "Incorrect username or code."
 		}
-		// A wrong code is answered on the page that asked for it.
+		// A wrong code or passkey is answered on the page that asked for it.
 		form, title := "login", "Sign in"
-		if reason == "invalid_code" {
+		if reason == "invalid_code" || reason == "invalid_passkey" {
 			switch r.PostFormValue("step") {
 			case "enroll":
 				form, title = "enroll", "Set up your authenticator"
@@ -227,7 +324,8 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 				form, title = "code", "Enter your code"
 			}
 		}
-		a.render(w, http.StatusUnauthorized, authPage{Title: title, Form: form, Next: next, Action: "/login", Error: msg})
+		a.render(w, http.StatusUnauthorized, authPage{Title: title, Form: form, Next: next, Action: "/login", Error: msg,
+			Factors: r.PostFormValue("factors")})
 	default:
 		w.Header().Set("Allow", "GET, HEAD, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -238,12 +336,18 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 // code or enrollment page while the login is pending, and the recovery
 // codes after an enrollment. It reports whether it answered.
 func (a *app) mfaStep(w http.ResponseWriter, r *http.Request, result, action, next string) bool {
+	pending, factors := r.Header.Get(headerPending), r.Header.Get(headerFactors)
 	switch {
-	case result == "pending" && r.Header.Get(headerPending) == "totp":
-		a.render(w, http.StatusOK, authPage{Title: "Enter your code", Form: "code", Next: next})
+	case result == "pending" && (pending == "totp" || pending == "second_factor"):
+		title := "Enter your code"
+		if pending == "second_factor" {
+			title = "Confirm it's you"
+		}
+		a.render(w, http.StatusOK, authPage{Title: title, Form: "code", Next: next, Factors: factors})
 		return true
-	case result == "pending" && r.Header.Get(headerPending) == "totp_enrollment":
-		a.render(w, http.StatusOK, authPage{Title: "Set up your authenticator", Form: "enroll", Next: next, Action: action})
+	case result == "pending" && (pending == "totp_enrollment" || pending == "factor_enrollment"):
+		a.render(w, http.StatusOK, authPage{Title: "Set up your authenticator", Form: "enroll", Next: next, Action: action,
+			Factors: factors})
 		return true
 	case result == "pending":
 		// A stage this application does not know: never treat it as
@@ -323,6 +427,8 @@ func (a *app) password(w http.ResponseWriter, r *http.Request) {
 		a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Account", Form: "password", Error: msg})
 	case "invalid_code":
 		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The code from your authenticator app is not valid."})
+	case "invalid_passkey":
+		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The passkey could not be used."})
 	default:
 		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The current password is incorrect."})
 	}
@@ -381,9 +487,9 @@ func (a *app) register(w http.ResponseWriter, r *http.Request) {
 	if msg == "" {
 		msg = "The account could not be created."
 	}
-	if reason == "invalid_code" {
+	if reason == "invalid_code" || reason == "invalid_passkey" {
 		a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Set up your authenticator", Form: "enroll",
-			Next: "/profile", Action: "/register", Error: msg})
+			Next: "/profile", Action: "/register", Error: msg, Factors: r.PostFormValue("factors")})
 		return
 	}
 	a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Create an account", Form: "register", Error: msg})

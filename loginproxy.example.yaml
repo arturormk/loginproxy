@@ -87,6 +87,11 @@ realms:
     # password: {min_length: 12, max_length: 256}   # characters after NFKC normalisation
     # authentication: password+totp   # a code from an authenticator app after the password
     # totp: {issuer: "Example Corp", enrollment_window: 14d}
+    # Passkeys (ADR 0022): a second step instead of the code, and with
+    # passwordless a complete sign-in. Needs mfa.key_file, and passkeys in
+    # each of the realm's session scopes. In password and totp realms only
+    # passwordless: true makes sense.
+    # passkeys: {enabled: true, passwordless: true}
 
   community:
     database: "/var/lib/loginproxy/realms/community.sqlite"
@@ -114,6 +119,12 @@ session_scopes:
     remember_me: 30d            # "remember me" lifetime; omit to disable
     # remember_me_idle_timeout: 7d
     # key_token_lifetime: 1h    # access tokens from key_login (1m to 30d)
+    # Required when the realm enables passkeys. Choose rp_id once: every
+    # passkey is bound to it. Origins must be on rp_id or a subdomain.
+    # passkeys:
+    #   rp_id: example.org
+    #   rp_name: "Example Corp"                # default: the TOTP issuer or realm name
+    #   origins: ["https://app.example.org"]   # default: https://<rp_id>
     # cookie:
     #   name: "__Host-lp-main"
     #   secure: true            # false only for plain-HTTP development; the
@@ -155,6 +166,10 @@ applications:
       # signed, for a short-lived access token. Answered by LoginProxy;
       # requires access_tokens: true (ADR 0021).
       # key_login: "POST /.auth/key"
+      # In realms with passkeys: LoginProxy answers this itself, with the
+      # LoginProxyPasskey script to GET and WebAuthn options and passkey
+      # management to POST (ADR 0022).
+      # passkey: "POST /.auth/passkey"
     # Other origins allowed to submit to the endpoints, and to send
     # session-authenticated POST/PUT/PATCH/DELETE requests (cross-origin
     # requests are otherwise refused with 403).
