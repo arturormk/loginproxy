@@ -8,6 +8,13 @@ service. Applications run behind LoginProxy and receive a verified user UUID
 and session UUID in trusted HTTP headers. They never see usernames, passwords
 or session credentials.
 
+New to authentication? Start with [docs/TUTORIAL.md](docs/TUTORIAL.md),
+a plain-language introduction to every concept LoginProxy uses, and
+[docs/HOWTO-USERS.md](docs/HOWTO-USERS.md) for managing accounts and
+setting up passkeys and SSH key logins. Coding
+agents building an application behind LoginProxy should read
+[docs/TUTORIAL-FOR-AGENTS.md](docs/TUTORIAL-FOR-AGENTS.md).
+
 See [docs/BLUEPRINT.md](docs/BLUEPRINT.md) for the architecture,
 [docs/PROTOCOL.md](docs/PROTOCOL.md) for what applications receive and must
 do, [docs/INTEGRATION.md](docs/INTEGRATION.md) for adapting an application,
