@@ -9,6 +9,8 @@ behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0012](adr/0012-application-api.md),
 [ADR 0013](adr/0013-session-variables.md) and
 [ADR 0014](adr/0014-cross-origin-protection-for-sessions.md).
+Planned multi-factor authentication is described in
+[ADR 0020](adr/0020-multi-factor-authentication-totp.md).
 
 Status: Milestone 8 (version 1.0 readiness). Header names are provisional until version 1.0.
 
@@ -115,6 +117,10 @@ The forwarded request carries:
 A request to an endpoint that lacks `X-Auth-Operation` did not pass through
 LoginProxy's endpoint handling, which means the deployment is
 misconfigured. Refuse it.
+
+Treat any `X-Auth-Result` other than `success` as "not logged in".
+[Multi-factor authentication](#multi-factor-authentication-planned) will
+add a third value, `pending`.
 
 ### Request bodies
 
@@ -253,6 +259,103 @@ requests are not checked.
 - `cross_origin_protection: endpoints` turns this off for an application,
   leaving only authentication endpoints checked. The application must
   then protect its own state-changing routes.
+
+## Multi-factor authentication (planned)
+
+**Not implemented yet.** This section describes the protocol decided in
+[ADR 0020](adr/0020-multi-factor-authentication-totp.md), so applications
+can prepare for it. Nothing in it applies to the current release.
+
+### Realm policy
+
+Each realm sets `authentication`:
+
+| Value | Login requires |
+|---|---|
+| `password` (default) | a password, as described above |
+| `password+totp` | a password, then a TOTP code (two-step login) |
+| `totp` | a username and a TOTP code |
+
+Codes come from any standard TOTP authenticator app, such as Microsoft
+Authenticator or Synology Secure SignIn. Access tokens are unaffected.
+
+### New headers and values
+
+| Header | Values |
+|---|---|
+| `X-Auth-Result` | adds `pending`: the login is not finished, and no session exists yet |
+| `X-Auth-Pending` | with `pending`: `totp` (ask for a code) or `totp_enrollment` (show the enrollment page) |
+| `X-Auth-Result-Reason` | adds `invalid_code`, `pending_expired`, `enrollment_closed` |
+| `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code); `token` for access tokens |
+| `X-Auth-Recovery-Codes` | `available` on the success that completes an enrollment |
+
+| Operation | Credential fields added (removed before forwarding) |
+|---|---|
+| `login` | `otp`, `recovery_code`, `invitation` (strings) |
+| `password` | `otp` (string), in `password+totp` realms |
+
+### Two-step login (`password+totp`)
+
+1. **Step 1:** the form POSTs `username` and `password` to `login`.
+   - A wrong password still gives `failure / invalid_credentials`.
+   - A correct one gives `X-Auth-Result: pending`. There are **no
+     identity headers** and no session yet. LoginProxy sets its own
+     short-lived pending cookie (5 minutes, 5 attempts).
+   - Render a code entry page (`X-Auth-Pending: totp`) or an enrollment
+     page (`totp_enrollment`).
+2. **Step 2:** the page POSTs `otp` (or `recovery_code`) to the **same**
+   `login` endpoint, with no `username` or `password`.
+   - **Success** is a normal login: new identity headers, and any previous
+     session in the scope has ended. `remember` is taken from step 1.
+   - **`invalid_code`:** show the code page again.
+   - **`pending_expired`:** send the user back to step 1.
+
+A body containing `username` and `password` always starts again at
+step 1. A body mixing step 1 and step 2 fields is rejected with 400.
+
+A valid `recovery_code` leads to `pending / totp_enrollment`: the user
+sets up a new authenticator, which replaces the old one.
+
+### Code-only login (`totp`)
+
+- The form POSTs `username` and `otp` to `login`, and login takes a
+  single step. A `password` field is rejected with 400.
+- Repeated wrong codes lock the account for a growing time, up to a day;
+  LoginProxy answers such attempts with 429. The lockout is per account
+  and survives restarts.
+
+### Enrollment
+
+LoginProxy generates the authenticator secret and shows it only to the
+browser. Your application's server never receives it.
+
+- Configure `endpoints.mfa_setup: "GET /path"`. LoginProxy answers this
+  path itself; it never reaches the application.
+  - **During `pending / totp_enrollment`:**
+    - `GET /path` returns an SVG QR code to show in an `<img>`.
+    - `GET /path?format=text` returns the secret as text, for users who
+      cannot scan.
+  - **After the success that completes enrollment:** when the response
+    carries `X-Auth-Recovery-Codes: available`, link to
+    `GET /path?format=recovery-codes`. It shows the recovery codes once,
+    within 10 minutes. Tell the user to save them.
+- The user confirms the enrollment by POSTing the first code as `otp` to
+  the endpoint that started the flow (`login` or `register`).
+- **Registration** in a TOTP realm ends in `pending / totp_enrollment`.
+  The account is created only when the first code is confirmed. The
+  success response then carries `X-Auth-Invitation-Id` as usual.
+- **Enrollment invitations** come from administrators and let an
+  existing account enroll, for example after a lost phone. The login form
+  POSTs `username` and `invitation` (no password), which leads to
+  `pending / totp_enrollment`. As with registration links, carry the
+  token in the URL fragment.
+- **`enrollment_closed`:** the account's enrollment deadline has passed.
+  Tell the user to contact an administrator.
+
+### Password change
+
+In `password+totp` realms the `password` operation also requires `otp`.
+Without a valid code, the operation fails with `invalid_code`.
 
 ## Session variables
 
