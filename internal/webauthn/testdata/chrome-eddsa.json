@@ -1,0 +1,37 @@
+{
+  "origin": "http://localhost:38593",
+  "rp_id": "localhost",
+  "user_handle": "MDEyMzQ1Njc4OWFiY2RlZg",
+  "registration_challenge": "cmVnaXN0cmF0aW9uIGNoYWxsZW5nZSBmb3IgZWRkc2E",
+  "assertion_challenge": "YXNzZXJ0aW9uIGNoYWxsZW5nZSBmb3IgZWRkc2EuLi4",
+  "registration": {
+    "authenticatorAttachment": "platform",
+    "clientExtensionResults": {},
+    "id": "_FDTMwzN-mJJRc1PAum4M7Gbmle05suJH40He9omP4U",
+    "rawId": "_FDTMwzN-mJJRc1PAum4M7Gbmle05suJH40He9omP4U",
+    "response": {
+      "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViBSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NFAAAAAQECAwQFBgcIAQIDBAUGBwgAIPxQ0zMMzfpiSUXNTwLpuDOxm5pXtObLiR-NB3vaJj-FpAEBAycgBiFYICcw4CsMUdleAWLlqJ_tqukWR1UFPqqhI8rdB43GVi2g",
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NFAAAAAQECAwQFBgcIAQIDBAUGBwgAIPxQ0zMMzfpiSUXNTwLpuDOxm5pXtObLiR-NB3vaJj-FpAEBAycgBiFYICcw4CsMUdleAWLlqJ_tqukWR1UFPqqhI8rdB43GVi2g",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiY21WbmFYTjBjbUYwYVc5dUlHTm9ZV3hzWlc1blpTQm1iM0lnWldSa2MyRSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6Mzg1OTMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "publicKey": "MCowBQYDK2VwAyEAJzDgKwxR2V4BYuWon-2q6RZHVQU-qqEjyt0HjcZWLaA",
+      "publicKeyAlgorithm": -8,
+      "transports": [
+        "internal"
+      ]
+    },
+    "type": "public-key"
+  },
+  "assertion": {
+    "authenticatorAttachment": "platform",
+    "clientExtensionResults": {},
+    "id": "_FDTMwzN-mJJRc1PAum4M7Gbmle05suJH40He9omP4U",
+    "rawId": "_FDTMwzN-mJJRc1PAum4M7Gbmle05suJH40He9omP4U",
+    "response": {
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVhOelpYSjBhVzl1SUdOb1lXeHNaVzVuWlNCbWIzSWdaV1JrYzJFdUxpNCIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6Mzg1OTMiLCJjcm9zc09yaWdpbiI6ZmFsc2UsIm90aGVyX2tleXNfY2FuX2JlX2FkZGVkX2hlcmUiOiJkbyBub3QgY29tcGFyZSBjbGllbnREYXRhSlNPTiBhZ2FpbnN0IGEgdGVtcGxhdGUuIFNlZSBodHRwczovL2dvby5nbC95YWJQZXgifQ",
+      "signature": "Ew-1FzeEHEPhnKKjATKPTIr_FEeoOwlTIMlUbctnH8cywiBOA_kcMhYViJV5dK5jvAnMUO8A-iNwMf-cuj3EAA",
+      "userHandle": "MDEyMzQ1Njc4OWFiY2RlZg"
+    },
+    "type": "public-key"
+  }
+}

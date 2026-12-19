@@ -1,0 +1,37 @@
+{
+  "origin": "http://localhost:38593",
+  "rp_id": "localhost",
+  "user_handle": "MDEyMzQ1Njc4OWFiY2RlZg",
+  "registration_challenge": "cmVnaXN0cmF0aW9uIGNoYWxsZW5nZSBmb3IgZXMyNTY",
+  "assertion_challenge": "YXNzZXJ0aW9uIGNoYWxsZW5nZSBmb3IgZXMyNTYuLi4",
+  "registration": {
+    "authenticatorAttachment": "platform",
+    "clientExtensionResults": {},
+    "id": "CLCSZ8qhcgO_bAz-9c6uRF5DOuKqP5xLQlVk-tCbZwo",
+    "rawId": "CLCSZ8qhcgO_bAz-9c6uRF5DOuKqP5xLQlVk-tCbZwo",
+    "response": {
+      "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NFAAAAAQECAwQFBgcIAQIDBAUGBwgAIAiwkmfKoXIDv2wM_vXOrkReQzriqj-cS0JVZPrQm2cKpQECAyYgASFYIMUL9iEhQYd-honHoo0y_pW8TKh0K-biolI4JnzTfQILIlggWy2EcQwjeD6qrPTUmBemSK0wFOejR8z8L3be0KM4BdQ",
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NFAAAAAQECAwQFBgcIAQIDBAUGBwgAIAiwkmfKoXIDv2wM_vXOrkReQzriqj-cS0JVZPrQm2cKpQECAyYgASFYIMUL9iEhQYd-honHoo0y_pW8TKh0K-biolI4JnzTfQILIlggWy2EcQwjeD6qrPTUmBemSK0wFOejR8z8L3be0KM4BdQ",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiY21WbmFYTjBjbUYwYVc5dUlHTm9ZV3hzWlc1blpTQm1iM0lnWlhNeU5UWSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6Mzg1OTMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExQv2ISFBh36GiceijTL-lbxMqHQr5uKiUjgmfNN9AgtbLYRxDCN4Pqqs9NSYF6ZIrTAU56NHzPwvdt7QozgF1A",
+      "publicKeyAlgorithm": -7,
+      "transports": [
+        "internal"
+      ]
+    },
+    "type": "public-key"
+  },
+  "assertion": {
+    "authenticatorAttachment": "platform",
+    "clientExtensionResults": {},
+    "id": "CLCSZ8qhcgO_bAz-9c6uRF5DOuKqP5xLQlVk-tCbZwo",
+    "rawId": "CLCSZ8qhcgO_bAz-9c6uRF5DOuKqP5xLQlVk-tCbZwo",
+    "response": {
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVhOelpYSjBhVzl1SUdOb1lXeHNaVzVuWlNCbWIzSWdaWE15TlRZdUxpNCIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6Mzg1OTMiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "signature": "MEUCIDoqKTe00RQ068zH-alaYbVv7bQLOyd6xu0p48c2LoVnAiEAsu55WAXLKj2KAgQ4u1HAZwqD6lTAAUYHTCFy0mn7fKI",
+      "userHandle": "MDEyMzQ1Njc4OWFiY2RlZg"
+    },
+    "type": "public-key"
+  }
+}

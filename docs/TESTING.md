@@ -51,6 +51,8 @@ each requirement to them. Cross-cutting ones are in
 | `session.FuzzParsePatch` | session variable patches never crash the parser; accepted ones encode to JSON objects |
 | `config.FuzzParse` | no configuration crashes the loader; accepted ones validate again |
 | `sshsig.FuzzParse` | no signature body crashes the SSHSIG parser or verifier |
+| `webauthn.FuzzCBOR` | no input crashes the CBOR decoder; whatever it accepts re-encodes to the same value |
+| `webauthn.FuzzParseResponses` | no passkey registration or assertion crashes parsing or verification |
 
 `make fuzz FUZZTIME=10m` for a longer run. A failing input is saved under
 the package's `testdata/fuzz/` and becomes a regression test: commit it
