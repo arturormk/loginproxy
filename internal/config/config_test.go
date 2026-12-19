@@ -435,8 +435,8 @@ routes:
 }
 
 func TestTOTPConfig(t *testing.T) {
-	totpEnforced = true
-	t.Cleanup(func() { totpEnforced = false })
+	codeOnlyEnforced = true
+	t.Cleanup(func() { codeOnlyEnforced = false })
 	head := "server: {listen: \"unix:/run/lp/proxy.sock\"}\napplications: {a: {}}\nroutes: {a: {application: a, upstream: \"http://127.0.0.1:1\"}}\n"
 
 	cfg, err := Parse([]byte(head + `
@@ -469,6 +469,71 @@ realms:
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := Parse([]byte(head + c.yaml + "\n"))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestMFAEndpointsConfig(t *testing.T) {
+	base := `
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+mfa: {key_file: /etc/lp/mfa.key}
+realms:
+  internal: {database: /var/lib/lp/internal.sqlite, authentication: password+totp, registration: invitation}
+  plain: {database: /var/lib/lp/plain.sqlite}
+sessions: {database: /var/lib/lp/sessions.sqlite}
+session_scopes: {s: {realm: internal}, p: {realm: plain}}
+routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
+`
+	cfg, err := Parse([]byte(base + `applications: {a: {session_scope: s, endpoints: {login: "POST /login", mfa_setup: "GET /mfa/setup"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Applications["a"]
+	if a.Endpoint["GET /mfa/setup"] != OpMFASetup || a.Endpoint["POST /login"] != OpLogin {
+		t.Errorf("endpoints %v", a.Endpoint)
+	}
+	if got := cfg.SessionScopes["s"].Cookie.PendingName(); got != "__Host-lp-s-pending" {
+		t.Errorf("pending cookie %q", got)
+	}
+	if w := strings.Join(cfg.Warnings(), "\n"); strings.Contains(w, "mfa_setup") {
+		t.Errorf("unexpected warning: %s", w)
+	}
+
+	cfg, err = Parse([]byte(base + `applications: {a: {session_scope: s, endpoints: {login: "POST /login"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(cfg.Warnings(), "\n"); !strings.Contains(w, "applications.a.endpoints.mfa_setup: not set") {
+		t.Errorf("warnings: %s", w)
+	}
+
+	for _, c := range []struct{ name, yaml, want string }{
+		{"setup as POST", `applications: {a: {session_scope: s, endpoints: {mfa_setup: "POST /mfa"}}}`, `must be "GET /path"`},
+		{"setup in password realm", `applications: {a: {session_scope: p, endpoints: {mfa_setup: "GET /mfa"}}}`, `realm "plain" does not use TOTP`},
+		{"register in TOTP realm", `applications: {a: {session_scope: s, endpoints: {register: "POST /join"}}}`, "not supported yet"},
+		{"setup collides", `applications: {a: {session_scope: s, endpoints: {login: "POST /x", mfa_setup: "GET /x"}}}`, ""},
+		{"pending cookie collides", "session_scopes: {t: {realm: internal, cookie: {name: __Host-lp-s-pending}}}\napplications: {a: {}}", "also used by session scope"},
+		{"code-only not yet", "realms: {k: {database: /x/k.sqlite, authentication: totp}}\napplications: {a: {}}", "not supported yet"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := base + c.yaml
+			if strings.HasPrefix(c.yaml, "session_scopes:") {
+				doc = strings.Replace(base, "session_scopes: {s: {realm: internal}, p: {realm: plain}}", "session_scopes: {s: {realm: internal}, p: {realm: plain}, t: {realm: internal, cookie: {name: __Host-lp-s-pending}}}", 1) + "applications: {a: {}}"
+			}
+			if strings.HasPrefix(c.yaml, "realms:") {
+				doc = strings.Replace(base, "  plain: {database: /var/lib/lp/plain.sqlite}", "  plain: {database: /var/lib/lp/plain.sqlite}\n  k: {database: /x/k.sqlite, authentication: totp}", 1) + "applications: {a: {}}"
+			}
+			_, err := Parse([]byte(doc))
+			if c.want == "" {
+				// Different methods on one path are different endpoints.
+				if err != nil {
+					t.Fatalf("unexpected error %v", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("error %v, want %q", err, c.want)
 			}

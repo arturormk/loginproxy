@@ -123,11 +123,8 @@ func (p *Proxy) applyPatch(ctx context.Context, h http.Header, fi *forwardInfo) 
 // still reach the client, so its cookie matches the server's state.
 func varsFailureResponse(w http.ResponseWriter, r *http.Request, vf *varsFailure) {
 	if fi := infoFrom(r.Context()); fi != nil {
-		switch {
-		case fi.setCookie != nil:
-			w.Header().Add("Set-Cookie", fi.setCookie.String())
-		case fi.clearCookie != nil:
-			w.Header().Add("Set-Cookie", fi.clearCookie.String())
+		for _, c := range fi.cookies() {
+			w.Header().Add("Set-Cookie", c.String())
 		}
 	}
 	msg := http.StatusText(vf.status)

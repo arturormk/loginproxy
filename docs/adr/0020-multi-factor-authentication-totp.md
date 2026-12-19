@@ -1,6 +1,6 @@
 # ADR 0020 — Multi-factor authentication with TOTP and two-step login
 
-- Status: proposed
+- Status: accepted; `password+totp` implemented, the rest in progress
 - Date: 2026-12-19
 
 ## Context
@@ -109,6 +109,16 @@ realms:
   - `users.mfa_enroll_by`: nullable column, the enrollment deadline
   - `invitations.user_id`: nullable column, for enrollment invitations
 
+### Implementation notes
+
+- **Claiming before storing.** An enrollment confirmation first checks
+  the code against the pending secret, then consumes the pending
+  authentication, and only then stores the factor. Of two concurrent
+  confirmations only one can store it; otherwise the recovery codes shown
+  to one could be replaced by the other's.
+- **Last login** is recorded when the second step completes, not when the
+  password is checked.
+
 ### Two-step login (`password+totp`)
 
 A login no longer always ends in success or failure. Between the two is a
@@ -152,8 +162,11 @@ A login no longer always ends in success or failure. Between the two is a
   - attempts left (5)
   - expiry (5 minutes)
   - encrypted fields for enrollment and registration (below)
-- **The cookie** is `__Host-lp-<scope>-pending`: `HttpOnly`, `Secure`,
-  `SameSite=Strict`, `Path=/`, with `Max-Age` equal to the expiry.
+- **The cookie** is the scope's session cookie name with `-pending`
+  appended (`__Host-lp-<scope>-pending` by default): `HttpOnly`,
+  `Secure`, `SameSite=Strict`, `Path=/`, with `Max-Age` equal to the
+  expiry. Configuration refuses a scope cookie name that equals another
+  scope's pending cookie name.
 - **It is not an identity:**
   - no identity headers are forwarded while it exists
   - `required` mode treats the request as anonymous (the login page and
@@ -202,7 +215,8 @@ so the change fails safe.
 - **The lockout can be used for denial of service:** anyone who knows a
   username can lock that user out for up to a day. This is accepted.
   `loginproxyctl user mfa unlock` clears the lockout, and alerts should
-  be raised on `mfa_failed`.
+  be raised on failed codes (`auth.login` with reason `invalid_code`) and
+  on lockouts (reason `mfa_locked`).
 - The same persistent counter also covers step 2 of `password+totp`, so
   code guessing with a stolen password is bounded the same way.
 
@@ -224,8 +238,13 @@ long-lived copy of the credential.
    - It returns:
      - by default, an SVG QR code of the `otpauth://totp/<issuer>:<username>?secret=…&issuer=…`
        URI
+     - with `?format=uri`, the URI itself as plain text: on a phone, a
+       link to it opens the authenticator app
      - with `?format=text`, the secret in grouped base32 as plain text,
        for users who cannot scan
+     - 404 without an enrollment in progress
+   - Its responses also carry `Content-Security-Policy: default-src
+     'none'; sandbox`, so the SVG can run nothing.
    - The response carries `Cache-Control: no-store`.
 3. The user scans the code and POSTs the first code as `otp` to the
    endpoint that started the flow.
@@ -341,13 +360,16 @@ The administrative API gains the same operations (ADR 0007).
 **Audit events** (ADR 0015) are recorded with user IDs only, never codes
 or secrets:
 
-- `mfa_pending`
-- `mfa_failed`, with reason `wrong_code`, `replay`, `locked` or
-  `expired`
-- `mfa_enrolled`
-- `mfa_recovery_used`
-- `mfa_reset`
-- `mfa_enrollment_closed`
+- `auth.mfa_pending`: a first step passed; with the stage
+- `auth.login` failures with reason `invalid_code` (detail
+  `wrong_code`, `replay`, `invalid_code`, `wrong_recovery_code`),
+  `pending_expired` or `enrollment_closed`; refusals with reason
+  `mfa_locked`
+- `auth.mfa_enrolled`
+- `auth.mfa_recovery_used`
+- `auth.mfa_setup`: the QR code, URI, secret or recovery codes were shown;
+  with the format, never the content
+- `auth.mfa_reset` *(with the administration commands)*
 
 ## Alternatives considered
 

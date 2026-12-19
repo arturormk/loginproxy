@@ -45,6 +45,10 @@ type CookieConfig struct {
 // IsSecure reports whether the cookie carries the Secure attribute.
 func (c CookieConfig) IsSecure() bool { return c.Secure == nil || *c.Secure }
 
+// PendingName is the name of the cookie that carries a pending
+// authentication between the steps of a login (ADR 0020).
+func (c CookieConfig) PendingName() string { return c.Name + "-pending" }
+
 // Authentication modes of an application (BLUEPRINT §12).
 const (
 	AuthNone     = "none"
@@ -146,6 +150,10 @@ type Endpoints struct {
 	LogoutAll string `yaml:"logout_all"`
 	Password  string `yaml:"password"`
 	Register  string `yaml:"register"`
+	// MFASetup is "GET /path": LoginProxy answers it itself with the QR
+	// code, the secret or the recovery codes of a TOTP enrollment
+	// (ADR 0020). Only in realms that use TOTP.
+	MFASetup string `yaml:"mfa_setup"`
 }
 
 // Operation names.
@@ -155,6 +163,7 @@ const (
 	OpLogoutAll = "logout_all"
 	OpPassword  = "password"
 	OpRegister  = "register"
+	OpMFASetup  = "mfa_setup"
 )
 
 // LoginRateLimit configures brute-force protection for authentication
@@ -250,10 +259,14 @@ func (c *Config) validateSessions(p *problems) {
 		case strings.HasPrefix(strings.ToLower(ck.Name), "__secure-") && !ck.IsSecure():
 			p.add("%s.cookie.name: __Secure- cookies require secure: true", where)
 		}
-		if other, dup := cookieNames[strings.ToLower(ck.Name)]; dup {
-			p.add("%s.cookie.name: also used by session scope %q", where, other)
+		// Each scope also has a cookie for pending authentications; no name
+		// may serve two purposes.
+		for _, n := range []string{ck.Name, ck.PendingName()} {
+			if other, dup := cookieNames[strings.ToLower(n)]; dup {
+				p.add("%s.cookie.name: %q is also used by session scope %q", where, n, other)
+			}
+			cookieNames[strings.ToLower(n)] = name
 		}
-		cookieNames[strings.ToLower(ck.Name)] = name
 	}
 }
 
@@ -334,13 +347,18 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		{OpLogoutAll, a.Endpoints.LogoutAll},
 		{OpPassword, a.Endpoints.Password},
 		{OpRegister, a.Endpoints.Register},
+		{OpMFASetup, a.Endpoints.MFASetup},
 	} {
 		if e.spec == "" {
 			continue
 		}
+		want := "POST"
+		if e.op == OpMFASetup {
+			want = "GET"
+		}
 		method, pth, ok := strings.Cut(e.spec, " ")
-		if !ok || method != "POST" || !validPath(pth) || strings.ContainsAny(pth, "?#") {
-			p.add("%s.endpoints.%s: must be \"POST /path\"", where, e.op)
+		if !ok || method != want || !validPath(pth) || strings.ContainsAny(pth, "?#") {
+			p.add("%s.endpoints.%s: must be \"%s /path\"", where, e.op, want)
 			continue
 		}
 		key := method + " " + pth
@@ -355,6 +373,12 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 	if a.Endpoints.Register != "" && rc != nil && rc.Registration != RegistrationInvitation {
 		p.add("%s.endpoints.register: realm %q does not allow registration (set realms.%s.registration: invitation)",
 			where, a.RealmName, a.RealmName)
+	}
+	if rc != nil && rc.UsesTOTP() && a.Endpoints.Register != "" {
+		p.add("%s.endpoints.register: registration in a realm that uses TOTP is not supported yet", where)
+	}
+	if a.Endpoints.MFASetup != "" && rc != nil && !rc.UsesTOTP() {
+		p.add("%s.endpoints.mfa_setup: realm %q does not use TOTP", where, a.RealmName)
 	}
 
 	seen := map[string]bool{}

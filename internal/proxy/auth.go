@@ -79,6 +79,7 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, a *app, fi 
 			}
 		}
 		fi.userID, fi.sessionID, fi.credential = sess.UserID, sess.ID, protocol.CredentialSession
+		fi.methods = strings.Join(sess.Methods, ",")
 		return true
 	}
 	if a.mode == config.AuthRequired && !a.isPublic(r.URL.Path) {
@@ -205,6 +206,7 @@ func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app
 	}
 	fi.userID, fi.sessionID = t.UserID, t.ID
 	fi.credential, fi.userKind = protocol.CredentialAccessToken, string(kind)
+	fi.methods = "token"
 	return true
 }
 
@@ -284,6 +286,8 @@ func (p *Proxy) operation(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		return p.changePassword(w, r, a, fi, sess)
 	case config.OpRegister:
 		return p.register(w, r, a, fi, sess)
+	case config.OpMFASetup:
+		return p.mfaSetup(w, r, a, fi, sess)
 	}
 	httpError(w, http.StatusInternalServerError)
 	return false
@@ -379,6 +383,9 @@ func (p *Proxy) unavailable(w http.ResponseWriter, r *http.Request, fi *forwardI
 }
 
 func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
+	if a.realm.UsesMFA() {
+		return p.loginMFA(w, r, a, fi, sess)
+	}
 	ctx := r.Context()
 	ipKey := p.ipKey(fi)
 	if p.throttled(w, r, fi, config.OpLogin, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
@@ -432,7 +439,7 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	}
 	p.acctLimit.Reset(acctKey)
 
-	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpLogin, sess, u, remember)
+	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpLogin, sess, u, remember, []string{session.MethodPassword})
 	if !ok {
 		return false
 	}
@@ -444,13 +451,13 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 // startSession gives the request a new session for u, replacing any
 // existing one: no session fixation, and no silent switch between users.
 func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, op string,
-	sess *session.Session, u realm.User, remember bool) (session.Session, bool) {
+	sess *session.Session, u realm.User, remember bool, methods []string) (session.Session, bool) {
 	if sess != nil {
 		if err := p.sessions.Revoke(ctx, sess.ID, session.ReasonRelogin); err != nil && !errors.Is(err, session.ErrNoSession) {
 			return session.Session{}, p.unavailable(w, r, fi, op, "revoke previous session", err)
 		}
 	}
-	ns, token, err := p.sessions.Create(ctx, a.scope, u.ID, remember)
+	ns, token, err := p.sessions.CreateWith(ctx, a.scope, u.ID, remember, methods)
 	if err != nil {
 		return session.Session{}, p.unavailable(w, r, fi, op, "create session", err)
 	}
@@ -462,6 +469,7 @@ func (p *Proxy) startSession(ctx context.Context, w http.ResponseWriter, r *http
 	fi.clearCookie = nil
 	fi.userID, fi.sessionID = ns.UserID, ns.ID
 	fi.credential, fi.userKind = protocol.CredentialSession, string(u.Kind)
+	fi.methods = strings.Join(ns.Methods, ",")
 	fi.result = resultSuccess
 	return ns, true
 }
@@ -546,7 +554,7 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 	}
 
 	// The account exists from here on, whatever happens to the session.
-	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, remember)
+	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, remember, []string{session.MethodPassword})
 	if !ok {
 		p.log.Error("account was registered but no session could be started; the user can log in",
 			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)
@@ -593,19 +601,28 @@ func (p *Proxy) logoutAll(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 
 func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	ctx := r.Context()
-	body, err := authreq.Parse(r, "current_password", "new_password")
-	var cur, next string
+	fields := []string{"current_password", "new_password"}
+	if a.realm.UsesMFA() {
+		// A stolen session alone must not be able to change the password
+		// (ADR 0020).
+		fields = append(fields, "otp")
+	}
+	body, err := authreq.Parse(r, fields...)
+	var cur, next, code string
 	if err == nil {
 		cur, err = body.String("current_password")
 	}
 	if err == nil {
 		next, err = body.String("new_password")
 	}
+	if err == nil && a.realm.UsesMFA() {
+		code, err = body.String("otp")
+	}
 	if err != nil {
 		p.badRequest(w, r, fi, config.OpPassword, err)
 		return false
 	}
-	body.Remove("current_password", "new_password")
+	body.Remove(fields...)
 	replaceBody(r, body)
 
 	if sess == nil {
@@ -614,6 +631,7 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 		return true
 	}
 	fi.userID, fi.sessionID, fi.credential = sess.UserID, sess.ID, protocol.CredentialSession
+	fi.methods = strings.Join(sess.Methods, ",")
 
 	ipKey := p.ipKey(fi)
 	acctKey := "password:" + sess.Realm + ":" + sess.UserID
@@ -637,6 +655,14 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 		return p.unavailable(w, r, fi, config.OpPassword, "verify current password", err)
 	}
 	p.acctLimit.Reset(acctKey)
+	if a.realm.UsesMFA() {
+		if !p.passwordCode(w, r, a, fi, sess, code) {
+			return false
+		}
+		if fi.result != "" {
+			return true
+		}
+	}
 
 	_, err = a.realm.SetPassword(ctx, sess.UserID, next)
 	var pe *password.PolicyError

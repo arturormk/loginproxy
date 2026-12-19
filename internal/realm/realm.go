@@ -308,6 +308,18 @@ func (r *Realm) Authenticate(ctx context.Context, username, pw string) (User, er
 	return r.verify(ctx, func() (*record, error) { return r.store.byKey(ctx, Key(username)) }, pw, true)
 }
 
+// CheckPassword is Authenticate without recording a login, for the first
+// step of a login that still needs a second factor (ADR 0020). The caller
+// records the login with RecordLogin once it completes.
+func (r *Realm) CheckPassword(ctx context.Context, username, pw string) (User, error) {
+	return r.verify(ctx, func() (*record, error) { return r.store.byKey(ctx, Key(username)) }, pw, false)
+}
+
+// RecordLogin records a completed login.
+func (r *Realm) RecordLogin(ctx context.Context, id string) error {
+	return r.store.setLastLogin(ctx, id, r.now())
+}
+
 // VerifyPassword checks the current password of the account with the given
 // UUID, with the same guarantees as Authenticate, without recording a login.
 // It is used before self-service password changes.

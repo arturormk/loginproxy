@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/arturormk/loginproxy/internal/config"
@@ -88,6 +89,40 @@ var spec = sqlitedb.Spec{
 			PRIMARY KEY (session_id, application)
 		) STRICT, WITHOUT ROWID;
 		`,
+		// 5: multi-factor authentication (ADR 0020). Sessions record how
+		// they were authenticated; existing ones were by password.
+		`
+		ALTER TABLE sessions ADD COLUMN methods TEXT NOT NULL DEFAULT 'pwd';
+
+		-- A login or registration between its steps: the user has passed
+		-- the first factor and must still give a code, or enroll. It is
+		-- not an identity. Only the hash of its token is stored.
+		CREATE TABLE pending_authentications (
+			id            TEXT PRIMARY KEY,
+			token_hash    BLOB NOT NULL UNIQUE,
+			scope         TEXT NOT NULL,
+			realm         TEXT NOT NULL,
+			user_id       TEXT NOT NULL,
+			application   TEXT NOT NULL,
+			operation     TEXT NOT NULL,
+			stage         TEXT NOT NULL,
+			methods       TEXT NOT NULL,
+			remember      INTEGER NOT NULL CHECK (remember IN (0, 1)),
+			attempts_left INTEGER NOT NULL,
+			data          BLOB,              -- sealed by the realm's MFA key
+			created_at    INTEGER NOT NULL,
+			expires_at    INTEGER NOT NULL
+		) STRICT;
+		CREATE INDEX pending_authentications_expiry ON pending_authentications (expires_at);
+
+		-- Recovery codes issued at enrollment, sealed, shown once to the
+		-- session the enrollment started.
+		CREATE TABLE recovery_code_reveals (
+			session_id TEXT PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE,
+			data       BLOB NOT NULL,
+			expires_at INTEGER NOT NULL
+		) STRICT;
+		`,
 	},
 }
 
@@ -126,6 +161,9 @@ type Session struct {
 	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
 	RevokeReason      string     `json:"revoke_reason,omitempty"`
 	Active            bool       `json:"active"`
+	// Methods lists how the session was authenticated, in the terms of
+	// RFC 8176 where it has them: pwd, otp, rec (a recovery code).
+	Methods []string `json:"methods"`
 
 	idle     time.Duration
 	absolute time.Time
@@ -213,9 +251,25 @@ func newToken() (string, []byte) { return secret.New(tokenPrefix) }
 // hashToken validates a session token's shape and returns its hash.
 func hashToken(t string) ([]byte, bool) { return secret.Hash(tokenPrefix, t) }
 
-// Create starts a new session for a user and returns it with its token.
-// remember is honoured only if the scope permits it.
+// Create starts a new session for a user authenticated by password and
+// returns it with its token. remember is honoured only if the scope
+// permits it.
 func (m *Manager) Create(ctx context.Context, scope, userID string, remember bool) (Session, string, error) {
+	return m.CreateWith(ctx, scope, userID, remember, []string{MethodPassword})
+}
+
+// Authentication methods recorded on sessions (ADR 0020).
+const (
+	MethodPassword     = "pwd"
+	MethodOTP          = "otp"
+	MethodRecoveryCode = "rec"
+)
+
+// CreateWith is Create for a session authenticated by the given methods.
+func (m *Manager) CreateWith(ctx context.Context, scope, userID string, remember bool, methods []string) (Session, string, error) {
+	if len(methods) == 0 {
+		return Session{}, "", errors.New("a session needs at least one authentication method")
+	}
 	pol, ok := m.policies[scope]
 	if !ok {
 		return Session{}, "", fmt.Errorf("unknown session scope %q", scope)
@@ -226,9 +280,10 @@ func (m *Manager) Create(ctx context.Context, scope, userID string, remember boo
 	token, hash := newToken()
 	id := ids.NewUUID()
 	_, err := m.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, token_hash, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, hash, scope, pol.Realm, userID, remember, ms(now), ms(now), idle.Milliseconds(), ms(now.Add(absolute)))
+		INSERT INTO sessions (id, token_hash, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at, methods)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, hash, scope, pol.Realm, userID, remember, ms(now), ms(now), idle.Milliseconds(), ms(now.Add(absolute)),
+		strings.Join(methods, ","))
 	if err != nil {
 		return Session{}, "", err
 	}
@@ -236,7 +291,7 @@ func (m *Manager) Create(ctx context.Context, scope, userID string, remember boo
 	return s, token, err
 }
 
-const columns = `id, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at, rotated_at, revoked_at, revoke_reason`
+const columns = `id, scope, realm, user_id, remember, created_at, last_seen_at, idle_timeout, expires_at, rotated_at, revoked_at, revoke_reason, methods`
 
 func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
 	var (
@@ -244,8 +299,9 @@ func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
 		created, seen, idle, exp int64
 		rotated, revoked         sql.NullInt64
 		reason                   sql.NullString
+		methods                  string
 	)
-	err := row.Scan(&s.ID, &s.Scope, &s.Realm, &s.UserID, &s.Remember, &created, &seen, &idle, &exp, &rotated, &revoked, &reason)
+	err := row.Scan(&s.ID, &s.Scope, &s.Realm, &s.UserID, &s.Remember, &created, &seen, &idle, &exp, &rotated, &revoked, &reason, &methods)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNoSession
 	}
@@ -263,6 +319,7 @@ func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
 		s.RevokedAt = &t
 	}
 	s.RevokeReason = reason.String
+	s.Methods = strings.Split(methods, ",")
 	if p, ok := m.pending(touchSession, s.ID); ok && p.After(s.LastSeenAt) {
 		s.LastSeenAt = p
 	}
@@ -469,6 +526,9 @@ func (m *Manager) Purge(ctx context.Context, retain time.Duration) (int, error) 
 		return int(n), err
 	}
 	t, _ := res.RowsAffected()
+	if err := m.purgePending(ctx); err != nil {
+		return int(n + t), err
+	}
 	return int(n + t), nil
 }
 

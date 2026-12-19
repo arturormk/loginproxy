@@ -133,10 +133,13 @@ Reviewed and found sound:
 
 Known and accepted for version 1.0:
 
-- **No multi-factor authentication or passkeys** (BLUEPRINT §38). A
-  password is the only factor; NIST SP 800-63B suggests 15 characters
-  for single-factor passwords. Set `password.min_length` accordingly.
-  Multi-factor authentication is the top priority after version 1.0.
+- **Multi-factor authentication is opt-in per realm** (ADR 0020). In
+  realms with `authentication: password` a password is the only factor;
+  NIST SP 800-63B suggests 15 characters for single-factor passwords. Set
+  `password.min_length` accordingly, or use `password+totp`. Passkeys are
+  not supported yet.
+- **TOTP codes can be phished,** like passwords: a fake login page can
+  relay a code within its 30 seconds. Only passkeys would prevent that.
 - **Rate limiting is per process and in memory.** It resets on restart.
   It limits each client address and each account, but not a slow password
   spray from many addresses against many accounts; alert on the failure

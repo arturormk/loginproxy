@@ -42,7 +42,11 @@ local API callers.
 | `auth.login` | success, failure, refused, error | failure: `reason=invalid_credentials` with `detail` `wrong_password`, `unknown_user`, `disabled`, `no_password`, `service_account` or `invalid_password`, and `lockout` when a lockout began; success: `session_id`, `remember`, `replaced_session_id` |
 | `auth.register` | success, failure, refused, error | failure: `invalid_invitation` (`detail`: `malformed`, `unknown`, `expired`, `revoked`, `used_up` or `wrong_application`, and `invitation_id` when known), `username_unavailable`, `invalid_username`, `password_policy` (with `detail`); success: `user_id`, `invitation_id`, `session_id` |
 | `auth.logout`, `auth.logout_all` | success, failure, refused, error | `sessions_revoked` for logout_all |
-| `auth.password` | success, failure, refused, error | failure: `unauthenticated`, `invalid_credentials` (with `detail`), `password_policy` (with `detail`); success: `sessions_revoked` (other sessions) |
+| `auth.password` | success, failure, refused, error | failure: `unauthenticated`, `invalid_credentials` (with `detail`), `invalid_code` (with `detail`), `password_policy` (with `detail`); refused: `mfa_locked`; success: `sessions_revoked` (other sessions) |
+| `auth.login` with MFA | failure, refused | failure: `invalid_code` (`detail`: `wrong_code`, `replay`, `invalid_code`, `wrong_recovery_code`; `attempts_left`), `pending_expired`, `enrollment_closed`; refused: `mfa_locked` (`retry_after`); success adds `methods` |
+| `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp` or `totp_enrollment`), `operation` |
+| `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id` |
+| `auth.mfa_setup` | success | `format`: what the setup endpoint showed (never the content) |
 | any `auth.*` | refused | `reason=rate_limited` (`retry_after`) or `reason=malformed` (`problem`) |
 | any `auth.*` | error | `step`: what failed |
 | `token.rejected` | refused | `reason`: `invalid`, `wrong_scope`, `not_accepted`, `user_disabled`, `user_deleted` |
@@ -76,6 +80,8 @@ and a change to them is announced in the release notes.
 | `token.rejected` with `wrong_scope` | a misconfigured agent, or a leaked token |
 | `request.untrusted_peer` | something other than NGINX connects over TCP |
 | `request.rejected` with `dot_segments` | path traversal attempts |
+| `auth.login` failures with `invalid_code`, or refusals with `mfa_locked` | someone with the password guessing codes, or a user whose phone clock is off |
+| `auth.mfa_recovery_used` | a user lost their authenticator, or someone else holds their password and recovery codes |
 | `service.failure` | database or disk problems: see the operational log |
 
 ### Retention
@@ -190,6 +196,11 @@ encrypted.
 |---|---|---|
 | `realms/<realm>.sqlite` | accounts, password hashes, invitations | every account in the realm is gone |
 | `sessions.sqlite` | session and access-token hashes, application keys, session variables | everyone signs in again; tokens and keys must be reissued |
+| the MFA key (`mfa.key_file`) | **not in backups**: the key that encrypts TOTP secrets and recovery codes | every user of a TOTP realm must enroll again |
+
+The MFA key is deliberately kept out of `backup create`, so a stolen
+backup reveals no usable TOTP secrets. Back it up once, separately, when
+you create it.
 
 ### Restoring
 
@@ -215,6 +226,42 @@ Restoring only a realm database is possible: sessions of accounts that no
 longer exist in it are refused when used. Restoring brings back accounts
 deleted since the backup, with their UUIDs, and the sessions and tokens
 of that time: revoke what should stay revoked.
+
+## Multi-factor authentication
+
+A realm with `authentication: password+totp` asks for a code from an
+authenticator app after the password
+([ADR 0020](adr/0020-multi-factor-authentication-totp.md),
+docs/PROTOCOL.md). To turn it on:
+
+1. Create the key, once, as the service's user:
+
+   ```sh
+   sudo -u loginproxy loginproxyctl mfa keygen /etc/loginproxy/mfa.key
+   ```
+
+   The command never overwrites a key. Copy the file somewhere safe,
+   apart from the database backups.
+2. Configure it and the realm:
+
+   ```yaml
+   mfa: {key_file: /etc/loginproxy/mfa.key}
+   realms:
+     internal:
+       database: /var/lib/loginproxy/realms/internal.sqlite
+       authentication: password+totp
+       totp: {issuer: "Example Corp", enrollment_window: 14d}
+   ```
+
+3. Give the realm's applications an enrollment page and
+   `endpoints.mfa_setup`; `loginproxy -check` warns about applications
+   with a login endpoint but no `mfa_setup`.
+
+Every account without an authenticator enrolls at its next login. With
+`enrollment_window`, accounts created later must do so within that time.
+Sessions that existed before the switch continue until they end; revoke
+them (`loginproxyctl session revoke-all`) to make everyone sign in with a
+code at once.
 
 ## Upgrades and database migrations
 

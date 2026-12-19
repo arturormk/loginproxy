@@ -8,9 +8,8 @@ behind it are in [ADR 0008](adr/0008-sessions-and-cookies.md) and
 [ADR 0011](adr/0011-registration-and-invitations.md),
 [ADR 0012](adr/0012-application-api.md),
 [ADR 0013](adr/0013-session-variables.md) and
-[ADR 0014](adr/0014-cross-origin-protection-for-sessions.md).
-Planned multi-factor authentication is described in
-[ADR 0020](adr/0020-multi-factor-authentication-totp.md).
+[ADR 0014](adr/0014-cross-origin-protection-for-sessions.md); multi-factor
+authentication in [ADR 0020](adr/0020-multi-factor-authentication-totp.md).
 
 Status: Milestone 8 (version 1.0 readiness). Header names are provisional until version 1.0.
 
@@ -35,11 +34,12 @@ Status: Milestone 8 (version 1.0 readiness). Header names are provisional until 
 | `X-Auth-Session-Id` | UUID of the session, or of the access token; stable for its lifetime, including token rotations |
 | `X-Auth-Credential` | `session` (browser cookie) or `access_token` (bearer token) |
 | `X-Auth-User-Kind` | `person` or `service` (a service account, which only uses access tokens) |
+| `X-Auth-Methods` | how the credential was authenticated: `pwd`, `otp`, `rec` (a recovery code), comma-separated; `token` for access tokens |
 | `X-Forwarded-For` | the client address, as one entry |
 | `X-Forwarded-Proto` | `http` or `https`, as seen by the ingress |
 | `X-Forwarded-Host` | the original `Host` (also kept in `Host`) |
 
-The four identity headers are present together or not at all.
+The identity headers are present together or not at all.
 
 The user UUID is stable for the lifetime of the account, including renames.
 It is never reused. Use it as the key for anything the application stores
@@ -108,19 +108,21 @@ The forwarded request carries:
 | Header | Values |
 |---|---|
 | `X-Auth-Operation` | `login`, `logout`, `logout_all`, `password`, `register` |
-| `X-Auth-Result` | `success` or `failure` |
-| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy`, `invalid_invitation`, `username_unavailable`, `invalid_username` |
+| `X-Auth-Result` | `success` or `failure`; `pending` in realms with [multi-factor authentication](#multi-factor-authentication) |
+| `X-Auth-Pending` | with `pending`: `totp` or `totp_enrollment` |
+| `X-Auth-Result-Reason` | on failure: `invalid_credentials`, `unauthenticated`, `password_policy`, `invalid_invitation`, `username_unavailable`, `invalid_username`; with MFA also `invalid_code`, `pending_expired`, `enrollment_closed` |
 | `X-Auth-Result-Detail` | for `password_policy`: `too_short`, `too_long`, `blank`, `same_as_username`, `invalid_characters`, `invalid_encoding`; for `invalid_username`: `too_short`, `too_long`, `invalid_characters` |
 | `X-Auth-Ended-Session-Id`, `X-Auth-Ended-User-Id` | on logout: the session that ended |
 | `X-Auth-Invitation-Id` | on successful registration: the UUID of the invitation used (never its token) |
+| `X-Auth-Recovery-Codes` | `available` on the login that completes an MFA enrollment |
 
 A request to an endpoint that lacks `X-Auth-Operation` did not pass through
 LoginProxy's endpoint handling, which means the deployment is
 misconfigured. Refuse it.
 
 Treat any `X-Auth-Result` other than `success` as "not logged in".
-[Multi-factor authentication](#multi-factor-authentication-planned) will
-add a third value, `pending`.
+In realms with [multi-factor authentication](#multi-factor-authentication)
+there is a third value, `pending`.
 
 ### Request bodies
 
@@ -137,9 +139,9 @@ add a third value, `pending`.
 
 | Operation | Credential fields (removed) |
 |---|---|
-| `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`) |
+| `login` | `username`, `password` (strings); `remember` (JSON boolean, or form `on`/`true`/`1`/`false`/`0`); with MFA also `otp`, `recovery_code` |
 | `logout`, `logout_all` | none; the body may be empty |
-| `password` | `current_password`, `new_password` (strings) |
+| `password` | `current_password`, `new_password` (strings); with MFA also `otp` |
 | `register` | `username`, `password`, `invitation` (strings); `remember` (as for login) |
 
 ### login
@@ -260,11 +262,16 @@ requests are not checked.
   leaving only authentication endpoints checked. The application must
   then protect its own state-changing routes.
 
-## Multi-factor authentication (planned)
+## Multi-factor authentication
 
-**Not implemented yet.** This section describes the protocol decided in
-[ADR 0020](adr/0020-multi-factor-authentication-totp.md), so applications
-can prepare for it. Nothing in it applies to the current release.
+The protocol decided in
+[ADR 0020](adr/0020-multi-factor-authentication-totp.md).
+
+**Status:** `password+totp` realms are implemented: two-step login,
+enrollment, recovery codes and password change. Code-only realms
+(`totp`), registration in TOTP realms and enrollment invitations are
+**not implemented yet**: the configuration refuses them. Their parts
+below are marked *(planned)*.
 
 ### Realm policy
 
@@ -274,7 +281,7 @@ Each realm sets `authentication`:
 |---|---|
 | `password` (default) | a password, as described above |
 | `password+totp` | a password, then a TOTP code (two-step login) |
-| `totp` | a username and a TOTP code |
+| `totp` *(planned)* | a username and a TOTP code |
 
 Codes come from any standard TOTP authenticator app, such as Microsoft
 Authenticator or Synology Secure SignIn. Access tokens are unaffected.
@@ -291,7 +298,7 @@ Authenticator or Synology Secure SignIn. Access tokens are unaffected.
 
 | Operation | Credential fields added (removed before forwarding) |
 |---|---|
-| `login` | `otp`, `recovery_code`, `invitation` (strings) |
+| `login` | `otp`, `recovery_code` (strings); `invitation` *(planned)* |
 | `password` | `otp` (string), in `password+totp` realms |
 
 ### Two-step login (`password+totp`)
@@ -308,15 +315,27 @@ Authenticator or Synology Secure SignIn. Access tokens are unaffected.
    - **Success** is a normal login: new identity headers, and any previous
      session in the scope has ended. `remember` is taken from step 1.
    - **`invalid_code`:** show the code page again.
-   - **`pending_expired`:** send the user back to step 1.
+   - **`pending_expired`:** send the user back to step 1. This is also
+     the answer when the browser has no pending login, or one started by
+     another application.
+   - **`invalid_credentials`:** the account was disabled or changed
+     between the steps; send the user back to step 1.
+   - **429** with `Retry-After`: too many wrong codes. The lockout is per
+     account, grows up to a day, and survives restarts.
 
 A body containing `username` and `password` always starts again at
-step 1. A body mixing step 1 and step 2 fields is rejected with 400.
+step 1, and replaces any pending login. A body mixing step 1 and step 2
+fields, or sending both `otp` and `recovery_code`, is rejected with 400.
+`remember` belongs to step 1.
+
+The pending cookie is named after the scope's session cookie with
+`-pending` appended (`__Host-lp-<scope>-pending`). It is `HttpOnly` and
+`SameSite=Strict`, never forwarded, and applications cannot set it.
 
 A valid `recovery_code` leads to `pending / totp_enrollment`: the user
 sets up a new authenticator, which replaces the old one.
 
-### Code-only login (`totp`)
+### Code-only login (`totp`) *(planned)*
 
 - The form POSTs `username` and `otp` to `login`, and login takes a
   single step. A `password` field is rejected with 400.
@@ -332,19 +351,24 @@ browser. Your application's server never receives it.
 - Configure `endpoints.mfa_setup: "GET /path"`. LoginProxy answers this
   path itself; it never reaches the application.
   - **During `pending / totp_enrollment`:**
-    - `GET /path` returns an SVG QR code to show in an `<img>`.
-    - `GET /path?format=text` returns the secret as text, for users who
-      cannot scan.
+    - `GET /path` (or `?format=svg`) returns an SVG QR code to show in
+      an `<img>`.
+    - `GET /path?format=uri` returns the `otpauth://` URI as text. On a
+      phone, a link to it can open the authenticator app directly.
+    - `GET /path?format=text` returns the secret as grouped base32 text,
+      for users who cannot scan.
+    - Without an enrollment in progress the answer is 404.
   - **After the success that completes enrollment:** when the response
     carries `X-Auth-Recovery-Codes: available`, link to
     `GET /path?format=recovery-codes`. It shows the recovery codes once,
     within 10 minutes. Tell the user to save them.
 - The user confirms the enrollment by POSTing the first code as `otp` to
-  the endpoint that started the flow (`login` or `register`).
-- **Registration** in a TOTP realm ends in `pending / totp_enrollment`.
+  the endpoint that started the flow. A `recovery_code` does not confirm
+  an enrollment.
+- *(planned)* **Registration** in a TOTP realm ends in `pending / totp_enrollment`.
   The account is created only when the first code is confirmed. The
   success response then carries `X-Auth-Invitation-Id` as usual.
-- **Enrollment invitations** come from administrators and let an
+- *(planned)* **Enrollment invitations** come from administrators and let an
   existing account enroll, for example after a lost phone. The login form
   POSTs `username` and `invitation` (no password), which leads to
   `pending / totp_enrollment`. As with registration links, carry the

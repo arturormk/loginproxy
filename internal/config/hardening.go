@@ -30,6 +30,9 @@ func (c *Config) Warnings() []string {
 		if a.Endpoints.Register != "" {
 			registers[a.RealmName] = true
 		}
+		if r := c.Realms[a.RealmName]; r != nil && r.UsesTOTP() && a.Endpoints.Login != "" && a.Endpoints.MFASetup == "" {
+			w.add("applications.%s.endpoints.mfa_setup: not set, so users of realm %q cannot enroll an authenticator through this application", name, a.RealmName)
+		}
 		if a.CrossOriginProtection == CrossOriginEndpoints {
 			w.add("applications.%s.cross_origin_protection: endpoints leaves session-authenticated writes unchecked; the application must reject cross-site requests itself", name)
 		}

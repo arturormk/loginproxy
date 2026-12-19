@@ -81,6 +81,9 @@ commands:
   backup list                              list backups
   backup verify DIR                        check a backup's files, checksums,
                                            integrity and schema versions (offline)
+  mfa keygen FILE                          create the key that protects TOTP secrets
+                                           and recovery codes (mode 0600); never
+                                           overwrites an existing file
   config check [--config PATH]             validate a configuration file
   version                                  print the version
 
@@ -143,6 +146,12 @@ func run(ctx context.Context, args []string, e *env) int {
 			return configCheck(rest[1:], e)
 		}
 		err = errUsage
+	case "mfa":
+		if len(rest) == 2 && rest[0] == "keygen" {
+			err = mfaKeygen(rest[1], e)
+		} else {
+			err = errUsage
+		}
 	case "status":
 		err = statusCmd(ctx, rest, e)
 	case "realm":

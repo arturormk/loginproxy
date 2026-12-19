@@ -13,6 +13,7 @@ import (
 
 	"github.com/arturormk/loginproxy/internal/admin"
 	"github.com/arturormk/loginproxy/internal/config"
+	"github.com/arturormk/loginproxy/internal/mfakey"
 	"github.com/arturormk/loginproxy/internal/password"
 	"github.com/arturormk/loginproxy/internal/realm"
 	"github.com/arturormk/loginproxy/internal/session"
@@ -453,5 +454,35 @@ func TestBackupCommands(t *testing.T) {
 	}
 	if r := h.call("", false, nil, "backup", "verify", paths[0]); r.code != 1 {
 		t.Errorf("verify pruned backup: %+v", r)
+	}
+}
+
+func TestMFAKeygen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mfa.key")
+	var out, errb bytes.Buffer
+	e := &env{stdout: &out, stderr: &errb}
+	if code := run(context.Background(), []string{"mfa", "keygen", path}, e); code != 0 {
+		t.Fatalf("keygen: %d %s", code, errb.String())
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file %v %v", fi, err)
+	}
+	data, _ := os.ReadFile(path)
+	if _, err := mfakey.Parse(string(data)); err != nil {
+		t.Errorf("generated key: %v", err)
+	}
+	if out.Len() != 0 || strings.Contains(errb.String(), strings.TrimSpace(string(data))) {
+		t.Error("key printed")
+	}
+	errb.Reset()
+	if code := run(context.Background(), []string{"mfa", "keygen", path}, e); code != 1 || !strings.Contains(errb.String(), "never replaced") {
+		t.Errorf("overwrite: %d %s", code, errb.String())
+	}
+	if again, _ := os.ReadFile(path); string(again) != string(data) {
+		t.Error("key overwritten")
+	}
+	if code := run(context.Background(), []string{"mfa", "keygen"}, e); code != 2 {
+		t.Errorf("missing argument: %d", code)
 	}
 }

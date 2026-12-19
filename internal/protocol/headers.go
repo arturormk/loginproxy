@@ -16,6 +16,10 @@ const (
 	HeaderCredential = "X-Auth-Credential"
 	// HeaderUserKind is "person" or "service".
 	HeaderUserKind = "X-Auth-User-Kind"
+	// HeaderMethods lists how the credential was authenticated,
+	// comma-separated: pwd, otp, rec (a recovery code), or token for
+	// access tokens (ADR 0020).
+	HeaderMethods = "X-Auth-Methods"
 )
 
 // Credential types reported in HeaderCredential.
@@ -30,11 +34,15 @@ const (
 	// HeaderOperation names the operation: login, logout, logout_all,
 	// password or register.
 	HeaderOperation = "X-Auth-Operation"
-	// HeaderResult is "success" or "failure".
+	// HeaderResult is "success", "failure" or "pending" (ADR 0020).
 	HeaderResult = "X-Auth-Result"
+	// HeaderPending says what a pending login needs next: "totp" (a
+	// code) or "totp_enrollment" (setting up an authenticator).
+	HeaderPending = "X-Auth-Pending"
 	// HeaderResultReason explains a failure: invalid_credentials,
 	// unauthenticated, password_policy, invalid_invitation,
-	// username_unavailable or invalid_username.
+	// username_unavailable, invalid_username, invalid_code,
+	// pending_expired or enrollment_closed.
 	HeaderResultReason = "X-Auth-Result-Reason"
 	// HeaderResultDetail refines password_policy and invalid_username
 	// failures with the rule that was violated, e.g. too_short.
@@ -48,6 +56,9 @@ const (
 	// registration used. It is the invitation's public UUID, never its
 	// token.
 	HeaderInvitationID = "X-Auth-Invitation-Id"
+	// HeaderRecoveryCodes is "available" on the success that completes an
+	// enrollment: the application's mfa_setup endpoint shows them once.
+	HeaderRecoveryCodes = "X-Auth-Recovery-Codes"
 )
 
 // Session variable headers (ADR 0013). Values are base64url-encoded JSON

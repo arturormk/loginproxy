@@ -64,12 +64,14 @@ type route struct {
 
 // app is an application's resolved authentication configuration.
 type app struct {
-	name          string
-	mode          string
-	scope         string
-	realm         *realm.Realm
-	cookieName    string
-	cookieSecure  bool
+	name         string
+	mode         string
+	scope        string
+	realm        *realm.Realm
+	cookieName   string
+	cookieSecure bool
+	// pendingCookie carries pending authentications (ADR 0020).
+	pendingCookie string
 	publicPaths   []string
 	loginRedirect string
 	endpoints     map[string]string
@@ -94,11 +96,16 @@ type forwardInfo struct {
 
 	// Identity, inserted as trusted headers.
 	userID, sessionID, credential, userKind string
+	methods                                 string
 
 	// Authentication operation metadata.
 	operation, result, reason, detail string
 	endedSessionID, endedUserID       string
 	invitationID                      string
+	pending, recoveryCodes            string
+
+	// pendingTokens are the request's pending authentication cookies.
+	pendingTokens []string
 
 	app  *app
 	vars varsState
@@ -106,7 +113,24 @@ type forwardInfo struct {
 	// Response instructions.
 	setCookie   *http.Cookie
 	clearCookie *http.Cookie
-	noStore     bool
+	// pendingCookie sets or clears the pending authentication cookie.
+	pendingCookie *http.Cookie
+	noStore       bool
+}
+
+// cookies returns the Set-Cookie instructions for the response.
+func (fi *forwardInfo) cookies() []*http.Cookie {
+	var out []*http.Cookie
+	switch {
+	case fi.setCookie != nil:
+		out = append(out, fi.setCookie)
+	case fi.clearCookie != nil:
+		out = append(out, fi.clearCookie)
+	}
+	if fi.pendingCookie != nil {
+		out = append(out, fi.pendingCookie)
+	}
+	return out
 }
 
 type forwardKey struct{}
@@ -154,6 +178,7 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 	}
 	for _, sc := range cfg.SessionScopes {
 		p.ourCookies[strings.ToLower(sc.Cookie.Name)] = true
+		p.ourCookies[strings.ToLower(sc.Cookie.PendingName())] = true
 	}
 	for name, ac := range cfg.Applications {
 		a := &app{name: name, mode: ac.Authentication}
@@ -161,6 +186,7 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 			sc := cfg.SessionScopes[ac.SessionScope]
 			a.scope = ac.SessionScope
 			a.cookieName = sc.Cookie.Name
+			a.pendingCookie = sc.Cookie.PendingName()
 			a.cookieSecure = sc.Cookie.IsSecure()
 			a.publicPaths = ac.PublicPaths
 			a.loginRedirect = ac.LoginRedirect
@@ -256,14 +282,17 @@ func (fi *forwardInfo) apply(h http.Header) {
 		set(protocol.HeaderSessionID, fi.sessionID)
 		set(protocol.HeaderCredential, fi.credential)
 		set(protocol.HeaderUserKind, fi.userKind)
+		set(protocol.HeaderMethods, fi.methods)
 	}
 	set(protocol.HeaderOperation, fi.operation)
 	set(protocol.HeaderResult, fi.result)
+	set(protocol.HeaderPending, fi.pending)
 	set(protocol.HeaderResultReason, fi.reason)
 	set(protocol.HeaderResultDetail, fi.detail)
 	set(protocol.HeaderEndedSessionID, fi.endedSessionID)
 	set(protocol.HeaderEndedUserID, fi.endedUserID)
 	set(protocol.HeaderInvitationID, fi.invitationID)
+	set(protocol.HeaderRecoveryCodes, fi.recoveryCodes)
 	fi.applyVars(h)
 }
 
@@ -307,14 +336,12 @@ func (p *Proxy) modifyResponse(res *http.Response) error {
 		p.log.Warn("downstream tried to set a LoginProxy session cookie; removed", "count", n)
 	}
 	if fi := infoFrom(res.Request.Context()); fi != nil {
-		switch {
-		case fi.setCookie != nil:
-			res.Header.Add("Set-Cookie", fi.setCookie.String())
-		case fi.clearCookie != nil:
-			res.Header.Add("Set-Cookie", fi.clearCookie.String())
+		cookies := fi.cookies()
+		for _, c := range cookies {
+			res.Header.Add("Set-Cookie", c.String())
 		}
 		switch {
-		case fi.noStore || fi.setCookie != nil || fi.clearCookie != nil:
+		case fi.noStore || len(cookies) > 0:
 			// Responses that change session state must never be cached.
 			res.Header.Set("Cache-Control", "no-store")
 		case fi.userID != "" && res.Header.Get("Cache-Control") == "":
@@ -482,11 +509,14 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) (routeID string) {
 	}
 	var cookies []string
 	if len(p.ourCookies) > 0 {
-		name := ""
+		var names []string
 		if a.mode != config.AuthNone {
-			name = a.cookieName
+			names = []string{a.cookieName, a.pendingCookie}
 		}
-		cookies = takeCookies(out.Header, p.ourCookies, name)
+		found := takeCookies(out.Header, p.ourCookies, names...)
+		if a.mode != config.AuthNone {
+			cookies, fi.pendingTokens = found[a.cookieName], found[a.pendingCookie]
+		}
 	}
 	switch {
 	case bearer != "":

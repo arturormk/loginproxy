@@ -70,6 +70,13 @@ application_api:
 #   parallelism: 4
 #   max_concurrent: 0     # simultaneous hash operations; 0 = number of CPUs
 
+# Multi-factor authentication (ADR 0020). The key encrypts TOTP secrets and
+# authenticates recovery codes; create it once with
+#   loginproxyctl mfa keygen /etc/loginproxy/mfa.key
+# and back it up apart from the databases. Required when a realm uses TOTP.
+# mfa:
+#   key_file: "/etc/loginproxy/mfa.key"
+
 # Realms are independent account populations, one SQLite database each.
 # A missing database is created (mode 0600) at start-up. A database records
 # the realm it belongs to and cannot be opened under another realm's name.
@@ -78,6 +85,8 @@ realms:
     database: "/var/lib/loginproxy/realms/internal.sqlite"
     # username: {min_length: 3, max_length: 64}     # ASCII letters, digits, . _ - @ +
     # password: {min_length: 12, max_length: 256}   # characters after NFKC normalisation
+    # authentication: password+totp   # a code from an authenticator app after the password
+    # totp: {issuer: "Example Corp", enrollment_window: 14d}
 
   community:
     database: "/var/lib/loginproxy/realms/community.sqlite"
@@ -137,6 +146,9 @@ applications:
       logout: "POST /logout"
       logout_all: "POST /logout-all"
       password: "POST /password"
+      # In realms with TOTP: LoginProxy answers this itself with the QR code
+      # of an enrollment, and the recovery codes once enrolled.
+      # mfa_setup: "GET /mfa/setup"
     # Other origins allowed to submit to the endpoints, and to send
     # session-authenticated POST/PUT/PATCH/DELETE requests (cross-origin
     # requests are otherwise refused with 403).

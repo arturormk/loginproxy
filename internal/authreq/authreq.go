@@ -158,6 +158,12 @@ func (b *Body) find(key string) (*field, bool) {
 	return nil, false
 }
 
+// Has reports whether a field is present.
+func (b *Body) Has(key string) bool {
+	_, ok := b.find(key)
+	return ok
+}
+
 // String returns a required string field.
 func (b *Body) String(key string) (string, error) {
 	f, ok := b.find(key)

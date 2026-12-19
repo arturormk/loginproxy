@@ -371,6 +371,21 @@ func (r *Realm) checkRecoveryCode(ctx context.Context, tx *sql.Tx, id, code stri
 	return "", nil
 }
 
+// CheckEnrollmentCode reports whether code is valid for secret, which is
+// being enrolled, without storing anything: an *AuthError (invalid_code or
+// wrong_code) if not. It lets the caller claim the enrollment attempt
+// before EnrollTOTP stores it.
+func (r *Realm) CheckEnrollmentCode(secret []byte, code string) error {
+	c, ok := totp.Normalize(code)
+	if !ok {
+		return &AuthError{Reason: "invalid_code"}
+	}
+	if _, ok := totp.Verify(secret, c, r.now(), -1); !ok {
+		return &AuthError{Reason: "wrong_code"}
+	}
+	return nil
+}
+
 // EnrollTOTP confirms an enrollment: code must be valid for secret, which
 // the user's app was given. The secret then replaces any previous one, the
 // account's recovery codes are replaced by new ones, which are returned,

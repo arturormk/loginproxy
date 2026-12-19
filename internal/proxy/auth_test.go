@@ -127,6 +127,13 @@ func newAuthEnv(t testing.TB) *authEnv { return newAuthEnvWith(t, nil) }
 // the default one that echoes its view of the request as JSON.
 func newAuthEnvWith(t testing.TB, downstream http.Handler) *authEnv {
 	t.Helper()
+	return buildAuthEnv(t, authConfig, nil, downstream)
+}
+
+// buildAuthEnv starts LoginProxy with a configuration template (%[1]s is a
+// temporary directory, %[2]q the downstream URL) whose realm is "internal".
+func buildAuthEnv(t testing.TB, configTemplate string, mfa *realm.MFAOptions, downstream http.Handler) *authEnv {
+	t.Helper()
 	e := &authEnv{t: t, hits: new(int), mu: &sync.Mutex{}, status: 200, logs: &syncBuf{}}
 	ds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
@@ -160,7 +167,7 @@ func newAuthEnvWith(t testing.TB, downstream http.Handler) *authEnv {
 	e.upstream = ds.URL
 
 	dir := t.TempDir()
-	cfg, err := config.Parse([]byte(fmt.Sprintf(authConfig, dir, ds.URL)))
+	cfg, err := config.Parse([]byte(fmt.Sprintf(configTemplate, dir, ds.URL)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +180,7 @@ func newAuthEnvWith(t testing.TB, downstream http.Handler) *authEnv {
 	e.realm = realm.New("internal", st, realm.Options{
 		Usernames: realm.DefaultUsernamePolicy,
 		Passwords: password.Policy{MinLength: 8, MaxLength: 64},
-		Hasher:    hasher, Logger: logger,
+		Hasher:    hasher, Logger: logger, MFA: mfa,
 	})
 	e.sessions, _, err = session.Open(context.Background(), filepath.Join(dir, "sessions.sqlite"),
 		session.PoliciesFromConfig(cfg), logger)

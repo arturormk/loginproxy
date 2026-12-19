@@ -30,16 +30,17 @@ func takeBearer(h http.Header) (token string, ok bool) {
 	return "", true
 }
 
-// takeCookies removes every LoginProxy session cookie (of any scope) from
-// the request's Cookie headers, so that no application ever receives a
-// session token, and returns the values found under name. Other cookies
+// takeCookies removes every LoginProxy cookie (of any scope) from the
+// request's Cookie headers, so that no application ever receives a session
+// token, and returns the values found under each of names. Other cookies
 // are forwarded unchanged.
-func takeCookies(h http.Header, ours map[string]bool, name string) []string {
+func takeCookies(h http.Header, ours map[string]bool, names ...string) map[string][]string {
 	lines, ok := h["Cookie"]
 	if !ok {
 		return nil
 	}
-	var values, kept []string
+	values := map[string][]string{}
+	var kept []string
 	for _, line := range lines {
 		for _, part := range strings.Split(line, ";") {
 			part = strings.TrimSpace(part)
@@ -49,8 +50,10 @@ func takeCookies(h http.Header, ours map[string]bool, name string) []string {
 			k, v, _ := strings.Cut(part, "=")
 			k = strings.TrimSpace(k)
 			if ours[strings.ToLower(k)] {
-				if k == name {
-					values = append(values, strings.TrimSpace(v))
+				for _, n := range names {
+					if k == n {
+						values[n] = append(values[n], strings.TrimSpace(v))
+					}
 				}
 				continue
 			}
@@ -118,4 +121,26 @@ func clearingCookie(name string, secure bool) *http.Cookie {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	}
+}
+
+// pendingCookie builds the cookie that carries a pending authentication
+// between the steps of a login (ADR 0020). It is strict: a pending login
+// only ever continues on the application's own pages.
+func pendingCookie(name, token string, secure bool, maxAge time.Duration) *http.Cookie {
+	return &http.Cookie{
+		Name:     name,
+		Value:    token,
+		Path:     "/",
+		Secure:   secure,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   max(1, int(maxAge.Seconds())),
+	}
+}
+
+// clearingPendingCookie instructs the browser to delete a pending cookie.
+func clearingPendingCookie(name string, secure bool) *http.Cookie {
+	c := pendingCookie(name, "", secure, 0)
+	c.MaxAge = -1
+	return c
 }
