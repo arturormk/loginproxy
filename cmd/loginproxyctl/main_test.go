@@ -443,7 +443,7 @@ func TestBackupCommands(t *testing.T) {
 		t.Fatalf("list: %+v %+v", r, list)
 	}
 	r = h.call("", false, nil, "backup", "verify", paths[2])
-	if r.code != 0 || !strings.Contains(r.stdout, "realms/internal.sqlite  realm     3/3     ok") {
+	if r.code != 0 || !strings.Contains(r.stdout, "realms/internal.sqlite  realm     4/4     ok") {
 		t.Errorf("verify: %+v", r)
 	}
 	os.WriteFile(filepath.Join(paths[2], "sessions.sqlite"), []byte("not a database"), 0o600)

@@ -149,3 +149,23 @@ routes: {app: {application: app, upstream: "http://127.0.0.1:8081"}}
 	}
 	os.Chmod(dir, 0o755)
 }
+
+func TestCheckMFAKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	os.Chmod(dir, 0o700)
+	key := filepath.Join(dir, "mfa.key")
+	os.WriteFile(key, []byte("k"), 0o600)
+	cfg := &Config{MFA: MFA{KeyFile: key}}
+	cfgPath := filepath.Join(dir, "missing.yaml")
+	if errs, warns := cfg.CheckFiles(cfgPath); len(errs) != 0 || len(warns) != 0 {
+		t.Errorf("sound key file: %v %v", errs, warns)
+	}
+	os.Chmod(key, 0o640)
+	if _, warns := cfg.CheckFiles(cfgPath); !strings.Contains(strings.Join(warns, "\n"), "MFA key is accessible to its group") {
+		t.Errorf("warnings: %v", warns)
+	}
+	os.Chmod(key, 0o604)
+	if errs, _ := cfg.CheckFiles(cfgPath); !strings.Contains(strings.Join(errs, "\n"), "MFA key is readable by every user") {
+		t.Errorf("errors: %v", errs)
+	}
+}

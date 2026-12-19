@@ -75,6 +75,44 @@ var migrations = []string{
 		PRIMARY KEY (invitation_id, user_id)
 	) STRICT;
 	`,
+	// 4: multi-factor authentication (ADR 0020).
+	`
+	-- When enrollment closes for an account without a factor; NULL leaves
+	-- it open. Cleared on enrollment.
+	ALTER TABLE users ADD COLUMN mfa_enroll_by INTEGER;
+
+	-- Enrollment invitations are bound to an existing account.
+	ALTER TABLE invitations ADD COLUMN user_id TEXT;
+
+	-- The TOTP secret, encrypted (internal/mfakey), and the last accepted
+	-- time step, so that no code is accepted twice.
+	CREATE TABLE mfa_totp (
+		user_id     TEXT PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+		secret      BLOB NOT NULL,
+		last_step   INTEGER NOT NULL,
+		enrolled_at INTEGER NOT NULL
+	) STRICT;
+
+	-- Single-use recovery codes, as HMACs (internal/mfakey).
+	CREATE TABLE mfa_recovery_codes (
+		user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		code_mac   BLOB NOT NULL,
+		created_at INTEGER NOT NULL,
+		used_at    INTEGER,
+		PRIMARY KEY (user_id, code_mac)
+	) STRICT;
+
+	-- Consecutive failed codes and the resulting lockout. The subject is
+	-- "u:" and a user UUID, or "n:" and a username key that matches no
+	-- account, so that unknown usernames behave exactly like real ones.
+	CREATE TABLE mfa_failures (
+		subject      TEXT PRIMARY KEY,
+		failures     INTEGER NOT NULL CHECK (failures > 0),
+		locked_until INTEGER,
+		updated_at   INTEGER NOT NULL
+	) STRICT;
+	CREATE INDEX mfa_failures_updated ON mfa_failures (updated_at);
+	`,
 }
 
 // Store is the SQLite persistence of one realm.
@@ -141,6 +179,7 @@ func (s *Store) Close() error { return s.db.Close() }
 type record struct {
 	User
 	passwordHash string
+	mfaEnrollBy  *time.Time // only written, by insertTx
 }
 
 const userColumns = `id, username, kind, status, created_at, updated_at, password_changed_at, last_login_at, password_hash`
@@ -204,10 +243,10 @@ func insertTx(ctx context.Context, tx *sql.Tx, r *record, key string) error {
 		return errIDTaken
 	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO users (id, username, username_key, kind, password_hash, status, created_at, updated_at, password_changed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO users (id, username, username_key, kind, password_hash, status, created_at, updated_at, password_changed_at, mfa_enroll_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.Username, key, r.Kind, nullString(r.passwordHash), r.Status,
-		toMillis(r.CreatedAt), toMillis(r.UpdatedAt), timeOrNull(r.PasswordChangedAt))
+		toMillis(r.CreatedAt), toMillis(r.UpdatedAt), timeOrNull(r.PasswordChangedAt), timeOrNull(r.mfaEnrollBy))
 	switch {
 	case sqlitedb.IsUniqueViolation(err, "users.username_key"):
 		return ErrUsernameTaken
@@ -306,6 +345,9 @@ func (s *Store) remove(ctx context.Context, id string, now time.Time) error {
 		return ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO deleted_users (id, deleted_at) VALUES (?, ?)", id, toMillis(now)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM mfa_failures WHERE subject = ?", userSubject(id)); err != nil {
 		return err
 	}
 	return tx.Commit()

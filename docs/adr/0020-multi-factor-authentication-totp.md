@@ -101,11 +101,13 @@ realms:
   key. A recovery code has about 50 bits of entropy, which a plain hash
   would not protect against offline guessing. With an HMAC, a copy of the
   database alone is useless.
-- **Schema:** the realm database gains schema version 7:
+- **Schema:** the realm database gains schema version 4:
   - `mfa_totp`: user, ciphertext, last accepted step, enrollment time
   - `mfa_recovery_codes`: user, HMAC, used-at time
-  - `mfa_failures`: user, failure count, window start, locked-until time
-  - `accounts.mfa_enroll_by`: nullable column, the enrollment deadline
+  - `mfa_failures`: subject (an account, or an unknown username), count
+    of consecutive failures, locked-until time
+  - `users.mfa_enroll_by`: nullable column, the enrollment deadline
+  - `invitations.user_id`: nullable column, for enrollment invitations
 
 ### Two-step login (`password+totp`)
 
@@ -182,13 +184,21 @@ so the change fails safe.
   of ADR 0009 resets on restart, which is not enough here. Code failures
   are therefore counted **per account in the realm database**
   (`mfa_failures`):
-  - From the 5th failure in a window, the account is locked. The lockout
-    starts at 1 minute and doubles up to 24 hours.
+  - From the 5th consecutive failure on, each failure locks the account.
+    The lockout starts at 1 minute and doubles with each further failure,
+    up to 24 hours. Attempts during a lockout are refused without being
+    checked or counted.
   - A success resets the counter.
   - The address and username counters in memory still apply on top.
-  - At the 24-hour cap an attacker gets about 5 guesses a day, and
-    succeeds with probability about 0.5% a year. That is acceptable for
-    AAL1 and is documented as such.
+  - At the 24-hour cap an attacker gets one guess a day, and succeeds
+    with probability about 0.1% a year. That is acceptable for AAL1 and
+    is documented as such.
+- **Unknown usernames are counted the same way,** in the same table and
+  on the same code path, keyed by the normalised username. Otherwise an
+  account would be locked after 5 failures while an unknown name would
+  not, and the extra database write would make failures for real accounts
+  slower; either would reveal which usernames exist. These records are
+  purged 48 hours after their last change.
 - **The lockout can be used for denial of service:** anyone who knows a
   username can lock that user out for up to a day. This is accepted.
   `loginproxyctl user mfa unlock` clears the lockout, and alerts should

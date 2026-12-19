@@ -232,6 +232,9 @@ func TestAccountsSectionsReject(t *testing.T) {
 		{"unknown realm key", "realms: {r: {database: /x/r.sqlite, approval_queue: true}}", "field approval_queue not found"},
 		{"open registration", "realms: {r: {database: /x/r.sqlite, registration: open}}", "not supported yet"},
 		{"bad registration", "realms: {r: {database: /x/r.sqlite, registration: anyone}}", "must be admin or invitation"},
+		{"totp not enforced", "mfa: {key_file: /etc/lp/mfa.key}\nrealms: {r: {database: /x/r.sqlite, authentication: totp}}", "not supported yet"},
+		{"bad authentication", "realms: {r: {database: /x/r.sqlite, authentication: sms}}", "must be password, password+totp or totp"},
+		{"totp block in password realm", "realms: {r: {database: /x/r.sqlite, totp: {issuer: X}}}", "only used with"},
 		{"relative app api socket", "application_api: {socket: app.sock}", "application_api.socket"},
 		{"world app api socket", "application_api: {socket: /run/app.sock, socket_mode: \"0666\"}", "other users"},
 		{"app api socket = admin", "administration: {socket: /run/x.sock}\napplication_api: {socket: /run/x.sock}", "same path"},
@@ -428,5 +431,47 @@ routes:
 	}
 	if got := cfg.Applications["b"].SessionVariables.MaxBytes; got != 512 {
 		t.Errorf("max_bytes %d", got)
+	}
+}
+
+func TestTOTPConfig(t *testing.T) {
+	totpEnforced = true
+	t.Cleanup(func() { totpEnforced = false })
+	head := "server: {listen: \"unix:/run/lp/proxy.sock\"}\napplications: {a: {}}\nroutes: {a: {application: a, upstream: \"http://127.0.0.1:1\"}}\n"
+
+	cfg, err := Parse([]byte(head + `
+mfa: {key_file: /etc/lp/mfa.key}
+realms:
+  plain: {database: /x/plain.sqlite}
+  internal: {database: /x/internal.sqlite, authentication: password+totp, totp: {issuer: "Example Corp", enrollment_window: 14d}}
+  kiosk: {database: /x/kiosk.sqlite, authentication: totp}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := cfg.Realms["plain"]; r.Authentication != AuthPassword || r.UsesTOTP() || r.TOTP != nil {
+		t.Errorf("plain realm %+v", r)
+	}
+	if r := cfg.Realms["internal"]; !r.UsesTOTP() || r.TOTP.Issuer != "Example Corp" || r.TOTP.EnrollmentWindow.D() != 14*24*time.Hour {
+		t.Errorf("internal realm %+v %+v", r, r.TOTP)
+	}
+	if r := cfg.Realms["kiosk"]; r.Authentication != AuthTOTP || r.TOTP.Issuer != "kiosk" || r.TOTP.EnrollmentWindow != 0 {
+		t.Errorf("kiosk realm %+v %+v", r, r.TOTP)
+	}
+
+	for _, c := range []struct{ name, yaml, want string }{
+		{"no key", "realms: {r: {database: /x/r.sqlite, authentication: totp}}", "mfa.key_file: required"},
+		{"relative key", "mfa: {key_file: mfa.key}\nrealms: {r: {database: /x/r.sqlite, authentication: totp}}", "absolute"},
+		{"colon issuer", "mfa: {key_file: /k}\nrealms: {r: {database: /x/r.sqlite, authentication: totp, totp: {issuer: \"a:b\"}}}", "':'"},
+		{"long issuer", "mfa: {key_file: /k}\nrealms: {r: {database: /x/r.sqlite, authentication: totp, totp: {issuer: " + strings.Repeat("x", 65) + "}}}", "at most 64"},
+		{"spaced issuer", "mfa: {key_file: /k}\nrealms: {r: {database: /x/r.sqlite, authentication: totp, totp: {issuer: \" x\"}}}", "leading or trailing"},
+		{"short window", "mfa: {key_file: /k}\nrealms: {r: {database: /x/r.sqlite, authentication: totp, totp: {enrollment_window: 5m}}}", "between 1h and 365d"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Parse([]byte(head + c.yaml + "\n"))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
 	}
 }

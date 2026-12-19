@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/arturormk/loginproxy/internal/ids"
+	"github.com/arturormk/loginproxy/internal/mfakey"
 	"github.com/arturormk/loginproxy/internal/password"
+	"github.com/arturormk/loginproxy/internal/totp"
 )
 
 // Status is an account's activation state.
@@ -68,7 +70,8 @@ var ErrInvalidCredentials = errors.New("invalid credentials")
 // AuthError records why an authentication attempt failed.
 type AuthError struct {
 	// Reason is one of: unknown_user, no_password, service_account,
-	// wrong_password, disabled, invalid_password.
+	// wrong_password, disabled, invalid_password; for codes (ADR 0020):
+	// invalid_code, wrong_code, replay, no_factor, wrong_recovery_code.
 	Reason string
 	// UserID is set when the attempted account exists.
 	UserID string
@@ -83,6 +86,19 @@ type Options struct {
 	Passwords password.Policy
 	Hasher    *password.Hasher
 	Logger    *slog.Logger
+	// MFA configures multi-factor authentication; nil when the realm uses
+	// passwords alone.
+	MFA *MFAOptions
+}
+
+// MFAOptions configure a realm's TOTP factor (ADR 0020).
+type MFAOptions struct {
+	Key *mfakey.Key
+	// Issuer is the service name shown in authenticator apps.
+	Issuer string
+	// EnrollmentWindow, if positive, is how long a new or reset account
+	// may take to enroll.
+	EnrollmentWindow time.Duration
 }
 
 // Realm provides the account operations of one realm.
@@ -93,6 +109,8 @@ type Realm struct {
 	passwords password.Policy
 	hasher    *password.Hasher
 	log       *slog.Logger
+	mfa       *MFAOptions
+	dummyTOTP []byte
 
 	now   func() time.Time
 	newID func() string
@@ -110,6 +128,8 @@ func New(name string, store *Store, o Options) *Realm {
 		passwords: o.Passwords,
 		hasher:    o.Hasher,
 		log:       o.Logger.With("realm", name),
+		mfa:       o.MFA,
+		dummyTOTP: totp.NewSecret(),
 		now:       func() time.Time { return time.Now().UTC() },
 		newID:     ids.NewUUID,
 	}
@@ -146,6 +166,9 @@ func (r *Realm) create(ctx context.Context, username string, kind Kind, pw *stri
 		CreatedAt: now,
 		UpdatedAt: now,
 	}}
+	if kind == KindPerson {
+		rec.mfaEnrollBy = r.enrollmentDeadline(now)
+	}
 	if pw != nil {
 		n, err := r.passwords.Check(*pw, username)
 		if err != nil {

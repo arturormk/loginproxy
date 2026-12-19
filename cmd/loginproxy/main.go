@@ -22,6 +22,7 @@ import (
 	"github.com/arturormk/loginproxy/internal/audit"
 	"github.com/arturormk/loginproxy/internal/config"
 	"github.com/arturormk/loginproxy/internal/metrics"
+	"github.com/arturormk/loginproxy/internal/mfakey"
 	"github.com/arturormk/loginproxy/internal/password"
 	"github.com/arturormk/loginproxy/internal/proxy"
 	"github.com/arturormk/loginproxy/internal/realm"
@@ -400,6 +401,14 @@ func openRealms(cfg *config.Config, logger *slog.Logger) (*realm.Manager, error)
 	if err != nil {
 		return nil, err
 	}
+	// The MFA key is read once, before any realm opens, so that a missing
+	// or malformed key stops start-up instead of failing logins later.
+	var mfaKey *mfakey.Key
+	if cfg.MFA.KeyFile != "" {
+		if mfaKey, err = mfakey.Load(cfg.MFA.KeyFile); err != nil {
+			return nil, fmt.Errorf("mfa.key_file: %w", err)
+		}
+	}
 	ctx := context.Background()
 	var realms []*realm.Realm
 	closeAll := func() {
@@ -416,11 +425,16 @@ func openRealms(cfg *config.Config, logger *slog.Logger) (*realm.Manager, error)
 		if created {
 			logger.Warn("created new, empty realm database", "realm", name, "database", rc.Database)
 		}
+		var mfa *realm.MFAOptions
+		if rc.UsesTOTP() {
+			mfa = &realm.MFAOptions{Key: mfaKey, Issuer: rc.TOTP.Issuer, EnrollmentWindow: rc.TOTP.EnrollmentWindow.D()}
+		}
 		realms = append(realms, realm.New(name, st, realm.Options{
 			Usernames: realm.UsernamePolicy{MinLength: rc.Username.MinLength, MaxLength: rc.Username.MaxLength},
 			Passwords: password.Policy{MinLength: rc.Password.MinLength, MaxLength: rc.Password.MaxLength},
 			Hasher:    hasher,
 			Logger:    logger,
+			MFA:       mfa,
 		}))
 	}
 	return realm.NewManager(realms...), nil

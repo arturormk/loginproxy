@@ -129,6 +129,17 @@ func (c *Config) CheckFiles(configPath string) (errs, warnings []string) {
 			addDir(filepath.Dir(sock), "socket")
 		}
 	}
+	if k := c.MFA.KeyFile; k != "" {
+		checkDir(&e, filepath.Dir(k), "MFA key")
+		if fi, err := os.Stat(k); err == nil {
+			switch mode := fi.Mode().Perm(); {
+			case mode&0o004 != 0:
+				e.add("%s: the MFA key is readable by every user (mode %04o); chmod 600 it", k, mode)
+			case mode&0o070 != 0:
+				w.add("%s: the MFA key is accessible to its group (mode %04o); chmod 600 it", k, mode)
+			}
+		}
+	}
 	for _, d := range sortedKeys(dirs) {
 		checkDir(&e, d, dirs[d])
 	}

@@ -337,7 +337,7 @@ func (r *Realm) Register(ctx context.Context, reg Registration) (User, Invitatio
 	rec := &record{User: User{
 		Username: reg.Username, Kind: KindPerson, Status: StatusActive,
 		CreatedAt: now, UpdatedAt: now, HasPassword: true, PasswordChangedAt: &now,
-	}, passwordHash: hash}
+	}, passwordHash: hash, mfaEnrollBy: r.enrollmentDeadline(now)}
 
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -89,7 +90,50 @@ type Realm struct {
 	// §20): "admin" (default; only administrators create accounts) or
 	// "invitation" (registration endpoints accept a valid invitation).
 	Registration string `yaml:"registration"`
+	// Authentication selects the factors a login needs (ADR 0020):
+	// "password" (default), "password+totp" or "totp".
+	Authentication string `yaml:"authentication"`
+	// TOTP configures authenticator-app codes; only in realms that use them.
+	TOTP *TOTP `yaml:"totp"`
 }
+
+// TOTP configures authenticator-app codes for a realm (ADR 0020).
+type TOTP struct {
+	// Issuer is the service name shown in authenticator apps. Defaults to
+	// the realm name.
+	Issuer string `yaml:"issuer"`
+	// EnrollmentWindow, when set, is how long a new account may take to
+	// enroll before enrollment closes. Zero leaves it open.
+	EnrollmentWindow Duration `yaml:"enrollment_window"`
+}
+
+// MFA holds the settings shared by every realm that uses multi-factor
+// authentication.
+type MFA struct {
+	// KeyFile holds the key that encrypts TOTP secrets and authenticates
+	// recovery codes. Required when any realm uses TOTP.
+	KeyFile string `yaml:"key_file"`
+}
+
+// Authentication modes of a realm.
+const (
+	AuthPassword     = "password"
+	AuthPasswordTOTP = "password+totp"
+	AuthTOTP         = "totp"
+)
+
+// UsesTOTP reports whether logins in the realm involve TOTP codes.
+func (r *Realm) UsesTOTP() bool {
+	return r.Authentication == AuthPasswordTOTP || r.Authentication == AuthTOTP
+}
+
+// totpEnforced is set once the proxy enforces TOTP logins. Until then the
+// TOTP modes are refused, so that no realm can appear protected by a second
+// factor that is not checked.
+var totpEnforced = false
+
+// MaxIssuerLength bounds totp.issuer, which apps show in a narrow list.
+const MaxIssuerLength = 64
 
 // Registration policies.
 const (
@@ -230,6 +274,8 @@ func (c *Config) validateRealms(p *problems) {
 			p.add("%s.registration: must be admin or invitation", where)
 		}
 
+		r.validateAuthentication(name, where, p)
+
 		u := &r.Username
 		if u.MinLength == 0 {
 			u.MinLength = DefaultUsernameMin
@@ -252,6 +298,19 @@ func (c *Config) validateRealms(p *problems) {
 			p.add("%s.password: lengths must satisfy %d <= min_length <= max_length <= %d",
 				where, MinPasswordLength, MaxPasswordLength)
 		}
+	}
+
+	totpRealms := 0
+	for _, r := range c.Realms {
+		if r != nil && r.UsesTOTP() {
+			totpRealms++
+		}
+	}
+	switch k := c.MFA.KeyFile; {
+	case k == "" && totpRealms > 0:
+		p.add("mfa.key_file: required when a realm uses TOTP (create one with loginproxyctl mfa keygen)")
+	case k != "" && (!filepath.IsAbs(k) || filepath.Clean(k) != k):
+		p.add("mfa.key_file: must be an absolute, clean path")
 	}
 
 	// Sockets and databases must not collide with one another.
@@ -313,4 +372,43 @@ func (sz *Size) UnmarshalYAML(n *yaml.Node) error {
 	}
 	*sz = v
 	return nil
+}
+
+func (r *Realm) validateAuthentication(name, where string, p *problems) {
+	switch r.Authentication {
+	case "":
+		r.Authentication = AuthPassword
+	case AuthPassword:
+	case AuthPasswordTOTP, AuthTOTP:
+		if !totpEnforced {
+			p.add("%s.authentication: %q is not supported yet; use password", where, r.Authentication)
+		}
+	default:
+		p.add("%s.authentication: must be password, password+totp or totp", where)
+	}
+	if !r.UsesTOTP() {
+		if r.TOTP != nil {
+			p.add("%s.totp: only used with authentication password+totp or totp", where)
+		}
+		return
+	}
+	if r.TOTP == nil {
+		r.TOTP = &TOTP{}
+	}
+	t := r.TOTP
+	if t.Issuer == "" {
+		t.Issuer = name
+	}
+	switch {
+	case len(t.Issuer) > MaxIssuerLength:
+		p.add("%s.totp.issuer: at most %d bytes", where, MaxIssuerLength)
+	case strings.Contains(t.Issuer, ":"):
+		// The otpauth label separates issuer and account with a colon.
+		p.add("%s.totp.issuer: must not contain ':'", where)
+	case strings.TrimSpace(t.Issuer) != t.Issuer || strings.IndexFunc(t.Issuer, func(c rune) bool { return c < 0x20 || c == 0x7f }) >= 0:
+		p.add("%s.totp.issuer: must not have control characters or leading or trailing spaces", where)
+	}
+	if w := t.EnrollmentWindow.D(); w != 0 && (w < time.Hour || w > 365*24*time.Hour) {
+		p.add("%s.totp.enrollment_window: must be between 1h and 365d", where)
+	}
 }

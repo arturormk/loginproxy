@@ -48,6 +48,7 @@ type Config struct {
 	Administration  Administration           `yaml:"administration"`
 	ApplicationAPI  ApplicationAPI           `yaml:"application_api"`
 	PasswordHashing PasswordHashing          `yaml:"password_hashing"`
+	MFA             MFA                      `yaml:"mfa"`
 	Realms          map[string]*Realm        `yaml:"realms"`
 	Sessions        Sessions                 `yaml:"sessions"`
 	SessionScopes   map[string]*SessionScope `yaml:"session_scopes"`
