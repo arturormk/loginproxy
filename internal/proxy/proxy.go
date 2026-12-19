@@ -54,6 +54,8 @@ type Proxy struct {
 	aud        *audit.Logger
 	m          *proxyMetrics
 	now        func() time.Time
+	// challenges serves key_login endpoints (ADR 0021).
+	challenges *challenges
 }
 
 type route struct {
@@ -80,6 +82,8 @@ type app struct {
 	// session-authenticated request (ADR 0014).
 	csrfSessions bool
 	accessTokens bool
+	// keyTokenLifetime is the lifetime of tokens from key_login.
+	keyTokenLifetime time.Duration
 	// varsMax is the session variable limit in bytes; 0 means disabled.
 	varsMax int
 }
@@ -165,6 +169,8 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 		aud: deps.Audit,
 		m:   newProxyMetrics(deps.Metrics),
 		now: time.Now,
+
+		challenges: newChallenges(),
 	}
 	if deps.Metrics != nil {
 		deps.Metrics.NewCollected("loginproxy_rate_limit_entries",
@@ -192,6 +198,7 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 			a.loginRedirect = ac.LoginRedirect
 			a.endpoints = ac.Endpoint
 			a.accessTokens = ac.AccessTokens
+			a.keyTokenLifetime = sc.KeyTokenLifetime.D()
 			if ac.SessionVariables.Enabled {
 				a.varsMax = ac.SessionVariables.MaxBytes
 			}
@@ -223,6 +230,7 @@ func (p *Proxy) RunMaintenance(ctx context.Context) {
 		case <-t.C:
 			p.ipLimit.Sweep()
 			p.acctLimit.Sweep()
+			p.challenges.sweep(p.now())
 		}
 	}
 }
@@ -517,6 +525,11 @@ func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) (routeID string) {
 		if a.mode != config.AuthNone {
 			cookies, fi.pendingTokens = found[a.cookieName], found[a.pendingCookie]
 		}
+	}
+	if bearer == "" && a.endpoints[out.Method+" "+out.URL.Path] == config.OpKeyLogin {
+		// Answered by LoginProxy; the application never sees it.
+		p.keyLogin(w, out, a, fi)
+		return
 	}
 	switch {
 	case bearer != "":

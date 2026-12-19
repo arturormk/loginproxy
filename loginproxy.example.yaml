@@ -113,6 +113,7 @@ session_scopes:
     # absolute_timeout: 24h     # maximum lifetime, however active
     remember_me: 30d            # "remember me" lifetime; omit to disable
     # remember_me_idle_timeout: 7d
+    # key_token_lifetime: 1h    # access tokens from key_login (1m to 30d)
     # cookie:
     #   name: "__Host-lp-main"
     #   secure: true            # false only for plain-HTTP development; the
@@ -149,6 +150,11 @@ applications:
       # In realms with TOTP: LoginProxy answers this itself with the QR code
       # of an enrollment, and the recovery codes once enrolled.
       # mfa_setup: "GET /mfa/setup"
+      # Machines with an SSH key registered to their service account
+      # (loginproxyctl key add) GET a challenge here and POST it back
+      # signed, for a short-lived access token. Answered by LoginProxy;
+      # requires access_tokens: true (ADR 0021).
+      # key_login: "POST /.auth/key"
     # Other origins allowed to submit to the endpoints, and to send
     # session-authenticated POST/PUT/PATCH/DELETE requests (cross-origin
     # requests are otherwise refused with 403).

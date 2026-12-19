@@ -98,9 +98,9 @@ applications:
   locked401: {session_scope: web, authentication: required}
   plain: {}
   legacy: {session_scope: web, cross_origin_protection: endpoints}
-  api: {session_scope: web, access_tokens: true, endpoints: {logout: "POST /logout"}}
+  api: {session_scope: web, access_tokens: true, endpoints: {logout: "POST /logout", key_login: "POST /.auth/key"}}
   cli: {session_scope: web, authentication: required, access_tokens: true}
-  otherapi: {session_scope: other, access_tokens: true}
+  otherapi: {session_scope: other, access_tokens: true, endpoints: {key_login: "POST /.auth/key"}}
   vars:
     session_scope: web
     access_tokens: true

@@ -27,7 +27,9 @@ decisions made during implementation.
 > - shared-session single sign-on, and LoginProxy-enforced required
 >   authentication
 > - CSRF protection and rate limiting on authentication endpoints
-> - opaque access tokens for scripts, agents and service accounts
+> - opaque access tokens for scripts, agents and service accounts, and
+>   key login: machines sign a challenge with an SSH key for a
+>   short-lived token
 > - invitation-based registration, with atomic invitation consumption
 > - multi-factor authentication per realm: a password and a code from an
 >   authenticator app such as Microsoft Authenticator, or a code alone;
@@ -185,6 +187,16 @@ TOKEN=$(loginproxyctl token create --realm internal --scope main \
 curl -H "Authorization: Bearer $TOKEN" -H 'X-Gateway-Route: demo' localhost:9000/whoami
 loginproxyctl token list --realm internal backup-agent
 loginproxyctl token revoke TOKEN-UUID
+```
+
+Machines can sign in with an SSH key instead, at an application's
+`key_login` endpoint, and receive a token that expires in an hour. The
+protocol and a shell client are in docs/PROTOCOL.md under "Key login for
+machines":
+
+```sh
+loginproxyctl key add --realm internal backup-agent /etc/backup/id_ed25519.pub
+loginproxyctl key list --realm internal backup-agent
 ```
 
 Self-service registration needs a realm with `registration: invitation`

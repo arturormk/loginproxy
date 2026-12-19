@@ -56,8 +56,27 @@ type AccessToken struct {
 	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
 	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 	RevokeReason string     `json:"revoke_reason,omitempty"`
-	Active       bool       `json:"active"`
+	// KeyID is the SSH key the token was obtained with (ADR 0021); empty
+	// for tokens an administrator issued.
+	KeyID  string `json:"key_id,omitempty"`
+	Active bool   `json:"active"`
 }
+
+// Methods is how requests made with the token were authenticated, for
+// X-Auth-Methods: "key" for tokens obtained with an SSH key, "token"
+// otherwise.
+func (t AccessToken) Methods() string {
+	if t.KeyID != "" {
+		return MethodKey
+	}
+	return MethodToken
+}
+
+// Authentication methods of access tokens.
+const (
+	MethodToken = "token"
+	MethodKey   = "key"
+)
 
 // Allows reports whether the token may be used with an application.
 func (t AccessToken) Allows(app string) bool {
@@ -71,6 +90,7 @@ type TokenRequest struct {
 	Name         string
 	Lifetime     time.Duration // zero: never expires
 	Applications []string
+	KeyID        string // the SSH key that obtained the token, if any
 }
 
 // Token lifetime and name limits.
@@ -116,9 +136,10 @@ func (m *Manager) CreateToken(ctx context.Context, req TokenRequest) (AccessToke
 	tok, hash := secret.New(accessTokenPrefix)
 	id := ids.NewUUID()
 	_, err := m.db.ExecContext(ctx, `
-		INSERT INTO access_tokens (id, token_hash, name, scope, realm, user_id, applications, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, hash, name, req.Scope, pol.Realm, req.UserID, strings.Join(apps, ","), ms(now), exp)
+		INSERT INTO access_tokens (id, token_hash, name, scope, realm, user_id, applications, created_at, expires_at, key_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, hash, name, req.Scope, pol.Realm, req.UserID, strings.Join(apps, ","), ms(now), exp,
+		sql.NullString{String: req.KeyID, Valid: req.KeyID != ""})
 	if err != nil {
 		return AccessToken{}, "", err
 	}
@@ -127,7 +148,7 @@ func (m *Manager) CreateToken(ctx context.Context, req TokenRequest) (AccessToke
 	return t, tok, err
 }
 
-const tokenColumns = `id, name, scope, realm, user_id, applications, created_at, expires_at, last_used_at, revoked_at, revoke_reason`
+const tokenColumns = `id, name, scope, realm, user_id, applications, created_at, expires_at, last_used_at, revoked_at, revoke_reason, key_id`
 
 func (m *Manager) scanToken(row interface{ Scan(...any) error }) (AccessToken, error) {
 	var (
@@ -135,9 +156,9 @@ func (m *Manager) scanToken(row interface{ Scan(...any) error }) (AccessToken, e
 		apps               string
 		created            int64
 		exp, used, revoked sql.NullInt64
-		reason             sql.NullString
+		reason, keyID      sql.NullString
 	)
-	err := row.Scan(&t.ID, &t.Name, &t.Scope, &t.Realm, &t.UserID, &apps, &created, &exp, &used, &revoked, &reason)
+	err := row.Scan(&t.ID, &t.Name, &t.Scope, &t.Realm, &t.UserID, &apps, &created, &exp, &used, &revoked, &reason, &keyID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AccessToken{}, ErrNoToken
 	}
@@ -153,7 +174,7 @@ func (m *Manager) scanToken(row interface{ Scan(...any) error }) (AccessToken, e
 	if p, ok := m.pending(touchToken, t.ID); ok && (t.LastUsedAt == nil || p.After(*t.LastUsedAt)) {
 		t.LastUsedAt = &p
 	}
-	t.RevokeReason = reason.String
+	t.RevokeReason, t.KeyID = reason.String, keyID.String
 	pol, ok := m.policies[t.Scope]
 	t.Active = ok && pol.Realm == t.Realm && t.RevokedAt == nil &&
 		(t.ExpiresAt == nil || m.now().Before(*t.ExpiresAt))
@@ -235,6 +256,23 @@ func (m *Manager) RevokeUserTokens(ctx context.Context, realm, userID, reason st
 	n, _ := res.RowsAffected()
 	if n > 0 {
 		m.log.Info("user access tokens revoked", "realm", realm, "user_id", userID, "count", n, "reason", reason)
+	}
+	return int(n), nil
+}
+
+// RevokeKeyTokens ends every live access token obtained with an SSH key.
+func (m *Manager) RevokeKeyTokens(ctx context.Context, realm, keyID, reason string) (int, error) {
+	now := ms(m.now())
+	res, err := m.db.ExecContext(ctx, `
+		UPDATE access_tokens SET revoked_at = ?, revoke_reason = ?
+		WHERE realm = ? AND key_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+		now, reason, realm, keyID, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		m.log.Info("access tokens of SSH key revoked", "realm", realm, "key_id", keyID, "count", n, "reason", reason)
 	}
 	return int(n), nil
 }

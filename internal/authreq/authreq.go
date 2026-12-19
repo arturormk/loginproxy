@@ -205,6 +205,9 @@ func (b *Body) Bool(key string) (bool, error) {
 	return false, malformed("field %q must be true or false", key)
 }
 
+// Len returns the number of fields.
+func (b *Body) Len() int { return len(b.fields) }
+
 // Remove deletes fields.
 func (b *Body) Remove(keys ...string) {
 	out := b.fields[:0]

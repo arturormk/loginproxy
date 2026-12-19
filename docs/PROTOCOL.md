@@ -34,7 +34,7 @@ Status: Milestone 8 (version 1.0 readiness). Header names are provisional until 
 | `X-Auth-Session-Id` | UUID of the session, or of the access token; stable for its lifetime, including token rotations |
 | `X-Auth-Credential` | `session` (browser cookie) or `access_token` (bearer token) |
 | `X-Auth-User-Kind` | `person` or `service` (a service account, which only uses access tokens) |
-| `X-Auth-Methods` | how the credential was authenticated: `pwd`, `otp`, `rec` (a recovery code), comma-separated; `token` for access tokens |
+| `X-Auth-Methods` | how the credential was authenticated: `pwd`, `otp`, `rec` (a recovery code), comma-separated; `token` for access tokens an administrator issued, `key` for those a machine obtained with its SSH key |
 | `X-Forwarded-For` | the client address, as one entry |
 | `X-Forwarded-Proto` | `http` or `https`, as seen by the ingress |
 | `X-Forwarded-Host` | the original `Host` (also kept in `Host`) |
@@ -73,6 +73,49 @@ works only in applications configured with `access_tokens: true`.
   | `401` + `WWW-Authenticate: Bearer error="invalid_token"` | the token is invalid, expired or revoked, or the application does not accept tokens |
   | `403` + `error="insufficient_scope"` | the token belongs to another scope or application |
   | `400` | the request also carries another `Authorization` value, or it is sent to an authentication endpoint |
+
+### Key login for machines
+
+A service account can have SSH public keys instead of, or as well as,
+long-lived tokens (ADR 0021). The machine keeps the private key and
+exchanges a signed challenge for a short-lived access token. It needs no
+clock and no library beyond `ssh-keygen` (OpenSSH 8.1 or later).
+
+- Configure `endpoints.key_login: "POST /path"` in an application with
+  `access_tokens: true`. LoginProxy answers both methods on that path
+  itself, as JSON, and never forwards them.
+- Register keys with `loginproxyctl key add --realm R ACCOUNT FILE`.
+  Accepted: Ed25519, ECDSA, FIDO hardware keys (`sk-…`) and RSA of at
+  least 3072 bits. A key belongs to one account of a realm.
+- **`GET /path`** returns `{"challenge": "lpc1_…", "expires_in": 120}`.
+  A challenge is valid for 2 minutes, once, at this application's
+  endpoint.
+- **`POST /path`** with `challenge` and `signature`, JSON or form-encoded.
+  The signature is the output of
+  `printf %s "$challenge" | ssh-keygen -Y sign -n loginproxy -f KEY`.
+
+  | Status | Body |
+  |---|---|
+  | `200` | `{"access_token": "lpt1_…", "token_type": "Bearer", "expires_in": 3600, "token_id": "…"}` |
+  | `400` | `{"error": "invalid_challenge"}`: unknown, expired or already used; get a new one. `invalid_request`: malformed body |
+  | `401` | `{"error": "invalid_credentials"}`: bad signature or namespace, unknown key, or an account that is disabled or not a service account |
+  | `429` | `{"error": "rate_limited"}` with `Retry-After`: too many failures from the client address |
+  | `503` | `{"error": "temporarily_unavailable"}` |
+
+- The token is valid in every application of the scope that accepts
+  tokens, for `session_scopes.<scope>.key_token_lifetime` (default 1h).
+  Requests carry `X-Auth-Methods: key`.
+- When a request answers `401 error="invalid_token"`, sign in again. The
+  machine does not need to track the expiry.
+- Removing the key revokes every token obtained with it.
+
+```sh
+url=https://api.example.org/.auth/key
+c=$(curl -fsS "$url" | jq -r .challenge)
+printf %s "$c" | ssh-keygen -Y sign -n loginproxy -f /etc/machine/id_ed25519 -q > /tmp/sig
+TOKEN=$(curl -fsS "$url" --data-urlencode "challenge=$c" --data-urlencode "signature@/tmp/sig" |
+  jq -r .access_token)
+```
 
 ## Authentication policy
 
@@ -292,7 +335,7 @@ Authenticator or Synology Secure SignIn. Access tokens are unaffected.
 | `X-Auth-Result` | adds `pending`: the login is not finished, and no session exists yet |
 | `X-Auth-Pending` | with `pending`: `totp` (ask for a code) or `totp_enrollment` (show the enrollment page) |
 | `X-Auth-Result-Reason` | adds `invalid_code`, `pending_expired`, `enrollment_closed`; and `invalid_invitation` for `login` |
-| `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code); `token` for access tokens |
+| `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code); `token` or `key` for access tokens |
 | `X-Auth-Recovery-Codes` | `available` on the success that completes an enrollment |
 
 | Operation | Credential fields added (removed before forwarding) |

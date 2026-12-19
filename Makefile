@@ -38,6 +38,7 @@ fuzz:
 	go test ./internal/proxy -run '^$$' -fuzz '^FuzzCookieStripping$$' -fuzztime $(FUZZTIME)
 	go test ./internal/session -run '^$$' -fuzz '^FuzzParsePatch$$' -fuzztime $(FUZZTIME)
 	go test ./internal/config -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME)
+	go test ./internal/sshsig -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME)
 
 # Benchmarks of docs/PERFORMANCE.md.
 bench:

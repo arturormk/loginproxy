@@ -81,6 +81,14 @@ commands:
   token show   ID
   token revoke ID
   token revoke-all --realm R (NAME | --id ID)
+  key add    --realm R (NAME | --id ID) [--name LABEL] [FILE | -]
+                                           register an SSH public key (one line,
+                                           from FILE or stdin) for a service
+                                           account's key logins
+  key list   --realm R (NAME | --id ID)
+  key remove --realm R (NAME | --id ID) KEY_ID|FINGERPRINT
+                                           remove a key and revoke the access
+                                           tokens obtained with it
   invitation create --realm R [--app APP] [--expires 7d] [--uses N] [--name LABEL]
                                            create a registration invitation; only
                                            the token is printed on stdout, once
@@ -195,6 +203,12 @@ func run(ctx context.Context, args []string, e *env) int {
 			break
 		}
 		err = tokenCmd(ctx, rest[0], rest[1:], e)
+	case "key":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = keyCmd(ctx, rest[0], rest[1:], e)
 	case "invitation":
 		if len(rest) == 0 {
 			err = errUsage
@@ -537,6 +551,9 @@ func printUser(w io.Writer, realmName string, u admin.User) error {
 	fmt.Fprintf(tw, "last login:\t%s\n", fmtTime(u.LastLoginAt))
 	fmt.Fprintf(tw, "sessions:\t%d active\n", u.ActiveSessions)
 	fmt.Fprintf(tw, "access tokens:\t%d active\n", u.ActiveTokens)
+	if u.Kind == realm.KindService {
+		fmt.Fprintf(tw, "SSH keys:\t%d\n", u.SSHKeys)
+	}
 	return tw.Flush()
 }
 

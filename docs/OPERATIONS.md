@@ -47,17 +47,18 @@ local API callers.
 | `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp` or `totp_enrollment`), `operation` |
 | `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id` |
 | `auth.mfa_setup` | success | `format`: what the setup endpoint showed (never the content) |
+| `auth.key_login` | success, failure, refused, error | failure: `invalid_challenge`, or `invalid_credentials` with `detail` `malformed_signature`, `unsupported_key`, `bad_signature`, `wrong_namespace`, `unknown_key`, `unknown_user`, `disabled` or `not_service_account`, plus `fingerprint` or `key_id` when known and `lockout` when a lockout began; success: `user_id`, `key_id`, `fingerprint`, `token_id` (ADR 0021) |
 | `auth.login` and `auth.register` with invitations | failure | `invalid_invitation` (`detail`: as for registration, or `not_enrollment`, `not_registration`, `wrong_user`, `disabled`) |
 | `admin.user.mfa.reset`, `admin.user.mfa.invitation`, `admin.user.mfa.open`, `admin.user.mfa.unlock`, `admin.realm.mfa.open` | success, failure, error | `sessions_revoked` and `invitation_id` for reset; `within` for open |
 | any `auth.*` | refused | `reason=rate_limited` (`retry_after`) or `reason=malformed` (`problem`) |
 | any `auth.*` | error | `step`: what failed |
-| `token.rejected` | refused | `reason`: `invalid`, `wrong_scope`, `not_accepted`, `user_disabled`, `user_deleted` |
+| `token.rejected` | refused | `reason`: `invalid`, `wrong_scope`, `not_accepted`, `user_disabled`, `user_deleted`, `key_removed` |
 | `session.cookie_ignored` | refused | `reason=ambiguous`, `count`: several session cookies in one request, none trusted |
 | `session.revoke` | success | `reason` `user_disabled` or `user_deleted`: a session of such an account found and ended at use |
 | `request.cross_origin` | refused | `method`, `origin`, `sec_fetch_site`, `upgrade`, `operation` (ADR 0014) |
 | `request.rejected` | refused | `reason`: `ambiguous_route`, `dot_segments`, `ambiguous_authorization` |
 | `request.untrusted_peer` | refused | `peer`: a TCP peer outside `trusted_ingress` |
-| `admin.user.create`, `admin.user.rename`, `admin.user.status`, `admin.user.password`, `admin.user.delete`, `admin.user.sessions.revoke`, `admin.user.tokens.revoke`, `admin.session.revoke`, `admin.token.create`, `admin.token.revoke`, `admin.invitation.create`, `admin.invitation.revoke`, `admin.application_key.create`, `admin.application_key.revoke`, `admin.backup.create` | success, failure, error | `error_code` on failure |
+| `admin.user.create`, `admin.user.rename`, `admin.user.status`, `admin.user.password`, `admin.user.delete`, `admin.user.sessions.revoke`, `admin.user.tokens.revoke`, `admin.session.revoke`, `admin.token.create`, `admin.token.revoke`, `admin.invitation.create`, `admin.invitation.revoke`, `admin.application_key.create`, `admin.application_key.revoke`, `admin.key.add`, `admin.key.remove`, `admin.backup.create` | success, failure, error | `error_code` on failure |
 | `appapi.invitation.create`, `appapi.invitation.revoke`, `appapi.session.variables.patch` | success, failure | `application`, `key_id` |
 | `appapi.auth` | refused | `reason`: `invalid_key`, `not_configured`, `capability_required` |
 | `service.start` | success | `version`, `config_sha256`, `pid` |
@@ -80,6 +81,8 @@ and a change to them is announced in the release notes.
 | many `auth.login` failures, many clients, `unknown_user` | credential stuffing |
 | `request.cross_origin` | an attack, or an application page on another origin that belongs in `trusted_origins` |
 | `token.rejected` with `wrong_scope` | a misconfigured agent, or a leaked token |
+| `auth.key_login` failures with `unknown_key` | a machine whose key was removed or never added, or a probe; `fingerprint` names the key |
+| many `auth.key_login` successes from one account | a client signing in for every request instead of reusing its token; each creates a token record |
 | `request.untrusted_peer` | something other than NGINX connects over TCP |
 | `request.rejected` with `dot_segments` | path traversal attempts |
 | `auth.login` failures with `invalid_code`, or refusals with `mfa_locked` | someone with the password guessing codes, or a user whose phone clock is off |

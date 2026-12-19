@@ -48,7 +48,7 @@ applications:
     authentication: required
     login_redirect: "/login"
     access_tokens: true
-    endpoints: {login: "POST /login", logout: "POST /logout"}
+    endpoints: {login: "POST /login", logout: "POST /logout", key_login: "POST /.auth/key"}
   other: {session_scope: notes, access_tokens: true}
   vault:
     session_scope: vault
@@ -145,6 +145,24 @@ expect 3 "$(grep -c '^data:' "$D/out")" "  ...every event"
 expect 403 "$(req /whoami -H "Authorization: Bearer $OTHER")" \
     "token limited to another application refused"
 
+# A machine with an SSH key (ADR 0021), signing in as the shell client in
+# the ADR does: get a challenge, sign it with ssh-keygen, exchange it.
+ssh-keygen -q -t ed25519 -N '' -C agent@check -f "$D/agent_key"
+ctl key add --realm team agent "$D/agent_key.pub" >/dev/null
+expect 200 "$(req /.auth/key)" "key login challenge"
+CH=$(field challenge)
+printf %s "$CH" | ssh-keygen -Y sign -n loginproxy -f "$D/agent_key" -q > "$D/sig"
+expect 200 "$(req /.auth/key --data-urlencode "challenge=$CH" --data-urlencode "signature@$D/sig")" \
+    "signed challenge exchanged for an access token"
+KTOKEN=$(field access_token)
+expect 200 "$(req /whoami -H "Authorization: Bearer $KTOKEN")" "key-obtained token reaches the application"
+expect "$AGENT" "$(field user_id)" "  ...as the agent's UUID"
+expect key "$(field methods)" "  ...authenticated by key"
+expect 400 "$(req /.auth/key --data-urlencode "challenge=$CH" --data-urlencode "signature@$D/sig")" \
+    "a challenge cannot be used twice"
+ctl key remove --realm team agent "$(ssh-keygen -lf "$D/agent_key.pub" | awk '{print $2}')" >/dev/null
+expect 401 "$(req /whoami -H "Authorization: Bearer $KTOKEN")" "removing the key revokes its token"
+
 # Signing out ends the session.
 expect 303 "$(req /logout -b "$D/jar" -H 'Origin: http://notes.test' -X POST)" "sign out"
 expect 401 "$(req /upload -b "$D/jar" -H "$SAME" --data x)" "ended session refused"
@@ -160,6 +178,7 @@ holds "sign-in audited with the NGINX request ID" bash -c \
     "grep '\"event\":\"auth.login\"' '$D/audit.log' | grep -q '\"request_id\":\"check-login-1\"'"
 holds "cross-site write audited" audit_has '"event":"request.cross_origin"'
 holds "token limited to another application audited" audit_has '"reason":"wrong_scope"'
+holds "key login audited" audit_has '"event":"auth.key_login","outcome":"success"'
 holds "no passwords or tokens in the audit log" bash -c \
     "! grep -qE 'correct-horse|lpt1_|lps1_|alice' '$D/audit.log'"
 expect 1 "$(metric 'loginproxy_http_rejected_total{reason="cross_origin"}')" "cross-site write counted"

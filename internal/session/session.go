@@ -123,6 +123,12 @@ var spec = sqlitedb.Spec{
 			expires_at INTEGER NOT NULL
 		) STRICT;
 		`,
+		// 6: access tokens obtained with an SSH key (ADR 0021) record the
+		// key, so that removing it revokes them.
+		`
+		ALTER TABLE access_tokens ADD COLUMN key_id TEXT;
+		CREATE INDEX access_tokens_key ON access_tokens (key_id) WHERE key_id IS NOT NULL;
+		`,
 	},
 }
 
@@ -181,6 +187,7 @@ const (
 	ReasonAdmin          = "admin"
 	ReasonMFAReset       = "mfa_reset"
 	ReasonMFAReplaced    = "mfa_replaced"
+	ReasonKeyRemoved     = "key_removed"
 )
 
 // ErrNoSession means the token or ID does not designate a live session:

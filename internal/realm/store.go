@@ -113,6 +113,19 @@ var migrations = []string{
 	) STRICT;
 	CREATE INDEX mfa_failures_updated ON mfa_failures (updated_at);
 	`,
+	// 5: SSH keys of service accounts (ADR 0021).
+	`
+	CREATE TABLE ssh_keys (
+		id           TEXT PRIMARY KEY,
+		user_id      TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		fingerprint  TEXT NOT NULL UNIQUE,  -- SHA256:..., one account per key
+		public_key   BLOB NOT NULL,         -- SSH wire format
+		name         TEXT NOT NULL,
+		created_at   INTEGER NOT NULL,
+		last_used_at INTEGER
+	) STRICT;
+	CREATE INDEX ssh_keys_user ON ssh_keys (user_id);
+	`,
 }
 
 // Store is the SQLite persistence of one realm.

@@ -14,6 +14,7 @@ independent security audit.
 | Passwords | never stored | Argon2id hashes (ADR 0006); never logged or forwarded |
 | Session tokens, access tokens, application keys, invitation tokens | clients only | 256-bit random secrets; only SHA-256 hashes stored; never logged or forwarded |
 | The identity an application acts on | `X-Auth-*` headers | set only by LoginProxy; any client-supplied copy, in any spelling, removed |
+| SSH public keys of service accounts | realm database | public by nature; a signature over a single-use, server-issued challenge proves the private key (ADR 0021) |
 | Account databases and backups | `/var/lib/loginproxy` | mode 0600 files in 0700 directories, service user only |
 
 ## Who it defends against
@@ -157,7 +158,11 @@ Known and accepted for version 1.0:
 - **No limit on sessions per account.** Someone with the password can
   create sessions until they expire.
 - **Access tokens are bearer tokens**, not bound to a client. Limit them
-  to applications and give them lifetimes.
+  to applications and give them lifetimes. Machines that can sign with an
+  SSH key should use key login (ADR 0021): their tokens last
+  `key_token_lifetime` (default 1h), and no long-lived secret is stored on
+  the machine. A token obtained that way is still a bearer token until it
+  expires.
 - **Single sign-on is per host.** Cookies are host-only by design.
 - **`SameSite=Lax` sends the cookie on top-level `GET` navigations from
   other sites.** LoginProxy cannot protect state changes made by `GET`.

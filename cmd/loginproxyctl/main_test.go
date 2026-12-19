@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -449,7 +450,7 @@ func TestBackupCommands(t *testing.T) {
 		t.Fatalf("list: %+v %+v", r, list)
 	}
 	r = h.call("", false, nil, "backup", "verify", paths[2])
-	if r.code != 0 || !strings.Contains(r.stdout, "realms/internal.sqlite  realm     4/4     ok") {
+	if r.code != 0 || !strings.Contains(r.stdout, fmt.Sprintf("realms/internal.sqlite  realm     %[1]d/%[1]d     ok", len(realm.Spec().Migrations))) {
 		t.Errorf("verify: %+v", r)
 	}
 	os.WriteFile(filepath.Join(paths[2], "sessions.sqlite"), []byte("not a database"), 0o600)

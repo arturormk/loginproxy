@@ -29,6 +29,10 @@ type SessionScope struct {
 	RememberMe            Duration `yaml:"remember_me"`
 	RememberMeIdleTimeout Duration `yaml:"remember_me_idle_timeout"` // default min(remember_me, 7d)
 
+	// KeyTokenLifetime is the lifetime of access tokens obtained with an
+	// SSH key at a key_login endpoint (ADR 0021). Default 1h.
+	KeyTokenLifetime Duration `yaml:"key_token_lifetime"`
+
 	Cookie CookieConfig `yaml:"cookie"`
 }
 
@@ -154,6 +158,11 @@ type Endpoints struct {
 	// code, the secret or the recovery codes of a TOTP enrollment
 	// (ADR 0020). Only in realms that use TOTP.
 	MFASetup string `yaml:"mfa_setup"`
+	// KeyLogin is "POST /path": LoginProxy answers it itself, issuing a
+	// challenge to GET and exchanging a challenge signed with a service
+	// account's SSH key for an access token on POST (ADR 0021). Only in
+	// applications that accept access tokens.
+	KeyLogin string `yaml:"key_login"`
 }
 
 // Operation names.
@@ -164,6 +173,7 @@ const (
 	OpPassword  = "password"
 	OpRegister  = "register"
 	OpMFASetup  = "mfa_setup"
+	OpKeyLogin  = "key_login"
 )
 
 // LoginRateLimit configures brute-force protection for authentication
@@ -186,6 +196,9 @@ const (
 	MaxSessionLifetime     = Duration(400 * 24 * time.Hour)
 	MinIdleTimeout         = Duration(time.Minute)
 	defaultRememberIdleCap = Duration(7 * 24 * time.Hour)
+
+	DefaultKeyTokenLifetime = Duration(time.Hour)
+	MaxKeyTokenLifetime     = Duration(30 * 24 * time.Hour)
 )
 
 func (c *Config) validateSessions(p *problems) {
@@ -241,6 +254,12 @@ func (c *Config) validateSessions(p *problems) {
 			}
 		} else if s.RememberMeIdleTimeout != 0 {
 			p.add("%s.remember_me_idle_timeout: set without remember_me", where)
+		}
+		if s.KeyTokenLifetime == 0 {
+			s.KeyTokenLifetime = DefaultKeyTokenLifetime
+		}
+		if s.KeyTokenLifetime < Duration(time.Minute) || s.KeyTokenLifetime > MaxKeyTokenLifetime {
+			p.add("%s.key_token_lifetime: must be at least 1m and at most 30d", where)
 		}
 
 		ck := &s.Cookie
@@ -348,6 +367,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		{OpPassword, a.Endpoints.Password},
 		{OpRegister, a.Endpoints.Register},
 		{OpMFASetup, a.Endpoints.MFASetup},
+		{OpKeyLogin, a.Endpoints.KeyLogin},
 	} {
 		if e.spec == "" {
 			continue
@@ -367,6 +387,18 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 			continue
 		}
 		a.Endpoint[key] = e.op
+		if e.op == OpKeyLogin {
+			// The same path issues challenges to GET.
+			get := "GET " + pth
+			if other, dup := a.Endpoint[get]; dup {
+				p.add("%s.endpoints.%s: same path as %s", where, e.op, other)
+				continue
+			}
+			a.Endpoint[get] = e.op
+		}
+	}
+	if a.Endpoints.KeyLogin != "" && !a.AccessTokens {
+		p.add("%s.endpoints.key_login: requires access_tokens: true", where)
 	}
 
 	rc := c.Realms[a.RealmName]

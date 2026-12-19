@@ -15,6 +15,7 @@ type User struct {
 	realm.User
 	ActiveSessions int `json:"active_sessions"`
 	ActiveTokens   int `json:"active_tokens"`
+	SSHKeys        int `json:"ssh_keys"`
 }
 
 type sessionsResponse struct {
@@ -50,8 +51,15 @@ func (s *Server) decorate(ctx context.Context, rl *realm.Realm, users ...realm.U
 			return nil, err
 		}
 	}
+	var keys map[string]int
+	if len(users) > 0 {
+		var err error
+		if keys, err = rl.KeyCounts(ctx); err != nil {
+			return nil, err
+		}
+	}
 	for i, u := range users {
-		out[i] = User{User: u, ActiveSessions: counts[u.ID], ActiveTokens: tokens[u.ID]}
+		out[i] = User{User: u, ActiveSessions: counts[u.ID], ActiveTokens: tokens[u.ID], SSHKeys: keys[u.ID]}
 	}
 	return out, nil
 }

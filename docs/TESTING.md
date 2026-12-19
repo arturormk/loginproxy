@@ -50,6 +50,7 @@ each requirement to them. Cross-cutting ones are in
 | `proxy.FuzzCookieStripping` | no LoginProxy session cookie reaches the application |
 | `session.FuzzParsePatch` | session variable patches never crash the parser; accepted ones encode to JSON objects |
 | `config.FuzzParse` | no configuration crashes the loader; accepted ones validate again |
+| `sshsig.FuzzParse` | no signature body crashes the SSHSIG parser or verifier |
 
 `make fuzz FUZZTIME=10m` for a longer run. A failing input is saved under
 the package's `testdata/fuzz/` and becomes a regression test: commit it

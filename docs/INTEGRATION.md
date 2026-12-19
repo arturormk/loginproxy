@@ -65,7 +65,10 @@ profiles, its permissions and its data.
    token limited to the application (`token create --app`). The token is
    removed from `Authorization` before the request is forwarded. The
    application's own `Authorization` values pass through, but behind
-   LoginProxy they are no longer needed.
+   LoginProxy they are no longer needed. Machines that can run `ssh-keygen`
+   are better served by a `key_login` endpoint and an SSH key
+   (`loginproxyctl key add`): they hold no long-lived secret and get
+   short-lived tokens (docs/PROTOCOL.md, "Key login for machines").
 
 8. **Leave bodies to stream.** LoginProxy does not buffer requests or
    responses: uploads, downloads, range requests, `Expect: 100-continue`,

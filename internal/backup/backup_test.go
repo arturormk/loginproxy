@@ -64,7 +64,7 @@ func TestCreateListVerifyPrune(t *testing.T) {
 			t.Errorf("%s: %v %v", f, err, fi)
 		}
 	}
-	if _, checks, err := Verify(ctx, path); err != nil || len(checks) != 2 || checks[1].SchemaVersion != 4 {
+	if _, checks, err := Verify(ctx, path); err != nil || len(checks) != 2 || checks[1].SchemaVersion != len(realm.Spec().Migrations) {
 		t.Errorf("verify: %v %+v", err, checks)
 	}
 

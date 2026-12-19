@@ -543,3 +543,44 @@ routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
 		})
 	}
 }
+
+func TestKeyLoginConfig(t *testing.T) {
+	base := `
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+realms: {internal: {database: /var/lib/lp/internal.sqlite}}
+sessions: {database: /var/lib/lp/sessions.sqlite}
+routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
+`
+	cfg, err := Parse([]byte(base + `session_scopes: {s: {realm: internal}}
+applications: {a: {session_scope: s, access_tokens: true, endpoints: {key_login: "POST /.auth/key"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := cfg.Applications["a"]
+	if a.Endpoint["POST /.auth/key"] != OpKeyLogin || a.Endpoint["GET /.auth/key"] != OpKeyLogin {
+		t.Errorf("endpoints %v", a.Endpoint)
+	}
+	if got := cfg.SessionScopes["s"].KeyTokenLifetime; got != DefaultKeyTokenLifetime {
+		t.Errorf("default lifetime %v", got)
+	}
+
+	for _, c := range []struct{ name, yaml, want string }{
+		{"without access tokens", `session_scopes: {s: {realm: internal}}
+applications: {a: {session_scope: s, endpoints: {key_login: "POST /k"}}}`, "requires access_tokens: true"},
+		{"as GET", `session_scopes: {s: {realm: internal}}
+applications: {a: {session_scope: s, access_tokens: true, endpoints: {key_login: "GET /k"}}}`, `must be "POST /path"`},
+		{"challenge path taken", `session_scopes: {s: {realm: internal}}
+applications: {a: {session_scope: s, access_tokens: true, endpoints: {key_login: "POST /k", mfa_setup: "GET /k"}}}`, "same path as"},
+		{"lifetime too long", `session_scopes: {s: {realm: internal, key_token_lifetime: 31d}}
+applications: {a: {session_scope: s}}`, "key_token_lifetime"},
+		{"lifetime too short", `session_scopes: {s: {realm: internal, key_token_lifetime: 30s}}
+applications: {a: {session_scope: s}}`, "key_token_lifetime"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Parse([]byte(base + c.yaml))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
+	}
+}

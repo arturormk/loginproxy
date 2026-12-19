@@ -145,3 +145,33 @@ func TestAccessTokenScopeRemoved(t *testing.T) {
 		t.Errorf("token valid after its scope moved to another realm: %v", err)
 	}
 }
+
+func TestKeyTokens(t *testing.T) {
+	m, _ := newManager(t)
+	const keyID = "0a1b2c3d-0000-4000-8000-000000000001"
+	byKey, secret, err := m.CreateToken(ctx, TokenRequest{Scope: "web", UserID: userA, Lifetime: time.Hour, KeyID: keyID})
+	if err != nil || byKey.KeyID != keyID || byKey.Methods() != MethodKey {
+		t.Fatalf("key token %+v, %v", byKey, err)
+	}
+	if v, err := m.ValidateToken(ctx, secret); err != nil || v.KeyID != keyID {
+		t.Fatalf("validate: %+v %v", v, err)
+	}
+	plain, _, _ := m.CreateToken(ctx, TokenRequest{Scope: "web", UserID: userA})
+	if plain.KeyID != "" || plain.Methods() != MethodToken {
+		t.Fatalf("plain token %+v", plain)
+	}
+	other, _, _ := m.CreateToken(ctx, TokenRequest{Scope: "web", UserID: userA, Lifetime: time.Hour, KeyID: "0a1b2c3d-0000-4000-8000-000000000002"})
+
+	n, err := m.RevokeKeyTokens(ctx, "internal", keyID, ReasonKeyRemoved)
+	if err != nil || n != 1 {
+		t.Fatalf("revoked %d, %v", n, err)
+	}
+	for id, want := range map[string]bool{byKey.ID: false, plain.ID: true, other.ID: true} {
+		if tok, _ := m.Token(ctx, id); tok.Active != want {
+			t.Errorf("token %s active = %v", id, tok.Active)
+		}
+	}
+	if tok, _ := m.Token(ctx, byKey.ID); tok.RevokeReason != ReasonKeyRemoved {
+		t.Errorf("reason %q", tok.RevokeReason)
+	}
+}

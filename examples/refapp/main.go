@@ -123,7 +123,7 @@ type identity struct {
 	SessionID      string `json:"session_id,omitempty"`
 	Credential     string `json:"credential,omitempty"` // session or access_token
 	UserKind       string `json:"user_kind,omitempty"`  // person or service
-	Methods        string `json:"methods,omitempty"`    // pwd, otp, rec, token
+	Methods        string `json:"methods,omitempty"`    // pwd, otp, rec, token, key
 	Host           string `json:"host"`
 	ForwardedFor   string `json:"forwarded_for,omitempty"`
 	ForwardedProto string `json:"forwarded_proto,omitempty"`

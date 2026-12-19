@@ -204,9 +204,27 @@ func (p *Proxy) authenticateToken(w http.ResponseWriter, r *http.Request, a *app
 		bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
 		return false
 	}
+	if t.KeyID != "" {
+		// Removing the key normally revoked its tokens already; this is
+		// the safety net (ADR 0021).
+		ok, err := a.realm.HasKey(ctx, t.KeyID, t.UserID)
+		if err != nil {
+			p.failure(r, fi, "look up SSH key", err)
+			httpError(w, http.StatusServiceUnavailable)
+			return false
+		}
+		if !ok {
+			if err := p.sessions.RevokeToken(ctx, t.ID, session.ReasonKeyRemoved); err != nil && !errors.Is(err, session.ErrNoToken) {
+				p.log.Error("could not revoke access token of removed SSH key", "token_id", t.ID, "err", err)
+			}
+			p.tokenRejected(r, fi, "reason", session.ReasonKeyRemoved, "token_id", t.ID, "user_id", t.UserID)
+			bearerError(w, http.StatusUnauthorized, "invalid_token", "the access token is invalid, expired or revoked")
+			return false
+		}
+	}
 	fi.userID, fi.sessionID = t.UserID, t.ID
 	fi.credential, fi.userKind = protocol.CredentialAccessToken, string(kind)
-	fi.methods = "token"
+	fi.methods = t.Methods()
 	return true
 }
 

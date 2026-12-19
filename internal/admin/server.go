@@ -33,7 +33,7 @@
 //	POST   /v1/backups                             {"keep"?} -> {"path", "manifest", "pruned"}
 //	GET    /v1/backups                             -> {"directory", "backups"}
 //
-// Multi-factor administration is listed in mfa.go.
+// Multi-factor administration is listed in mfa.go, SSH keys in keys.go.
 //
 // POST .../users accepts "kind": "service" to create a service account,
 // which has no password and authenticates only with access tokens.
@@ -126,6 +126,7 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("POST /v1/backups", s.withBackups(s.createBackup))
 	s.mux.HandleFunc("GET /v1/backups", s.withBackups(s.listBackups))
 	s.registerMFA()
+	s.registerKeys()
 	return s
 }
 
@@ -406,6 +407,7 @@ func classify(err error) (code, reason, message string, status int) {
 	var pe *password.PolicyError
 	var te *session.TokenError
 	var ire *realm.InvitationRequestError
+	var ke *realm.KeyError
 	switch {
 	case errors.Is(err, realm.ErrNotFound):
 		return "user_not_found", "", "no such user", http.StatusNotFound
@@ -415,6 +417,14 @@ func classify(err error) (code, reason, message string, status int) {
 		return "token_not_found", "", "no such access token", http.StatusNotFound
 	case errors.Is(err, realm.ErrServiceAccount):
 		return "service_account", "", "service accounts have no password or second factor", http.StatusUnprocessableEntity
+	case errors.Is(err, realm.ErrKeyNotFound):
+		return "key_not_found", "", "no such SSH key", http.StatusNotFound
+	case errors.Is(err, realm.ErrKeyTaken):
+		return "key_taken", "", "the key is already registered in this realm", http.StatusConflict
+	case errors.Is(err, realm.ErrPersonKey):
+		return "not_service_account", "", "only service accounts may have SSH keys", http.StatusUnprocessableEntity
+	case errors.As(err, &ke):
+		return "invalid_key", ke.Reason, ke.Message, http.StatusUnprocessableEntity
 	case errors.Is(err, realm.ErrMFAUnavailable):
 		return "mfa_not_enabled", "", "the realm does not use TOTP", http.StatusConflict
 	case errors.As(err, &te):
