@@ -123,16 +123,19 @@ The answer:
 
 LoginProxy, in order:
 
-1. Checks the challenge's MAC, application and expiry. A bad or expired
-   challenge gets `400 {"error": "invalid_challenge"}`. The client should
-   fetch a new one.
-2. Marks the challenge as used. Each challenge can be exchanged **once**:
+1. Checks the challenge's MAC, application and expiry, and that it has
+   not been used. A bad, expired or used challenge gets
+   `400 {"error": "invalid_challenge"}`. The client should fetch a new
+   one. Nothing is stored at this point.
+2. Each challenge can be exchanged **once**:
    - Used challenges are remembered in memory until they expire.
-   - A challenge is marked used whether or not the signature turns out to
-     be valid. A rejected attempt therefore cannot be retried with the
-     same challenge.
-   - Only challenges with a valid MAC are remembered, at most 100 000 at a
-     time. Past that limit LoginProxy answers 503.
+   - A challenge is marked used only after its signature verifies with a
+     registered key of an active service account (step 4), atomically, so
+     one of several concurrent exchanges succeeds. A failed attempt
+     leaves nothing behind. Unauthenticated clients therefore cannot fill
+     the memory, and a valid signature cannot be replayed.
+   - At most 100 000 challenges are remembered at a time. Past that limit
+     LoginProxy answers 503; only key holders can reach it.
 3. Parses the SSHSIG blob and checks:
    - namespace `loginproxy`, so that git or file signatures made with the
      same key cannot be replayed here

@@ -82,23 +82,42 @@ var (
 	errChallengeFull = errors.New("too many outstanding challenges")
 )
 
-// claim checks a challenge and marks it used. It fails for challenges this
-// process did not issue for app, expired ones and ones presented before.
-func (c *challenges) claim(app, s string, now time.Time) error {
+// check reports whether a challenge is one this process issued for app,
+// unexpired and not yet used, without marking it. It costs no memory, so
+// it may run before the client has proved anything.
+func (c *challenges) check(app, s string, now time.Time) (time.Time, error) {
 	enc, ok := strings.CutPrefix(s, challengePrefix)
 	if !ok || len(enc) != base64.RawURLEncoding.EncodedLen(challengeRaw) {
-		return errChallenge
+		return time.Time{}, errChallenge
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil || len(raw) != challengeRaw {
-		return errChallenge
+		return time.Time{}, errChallenge
 	}
 	if !hmac.Equal(raw[8+challengeRandom:], c.mac(app, raw[:8+challengeRandom])) {
-		return errChallenge
+		return time.Time{}, errChallenge
 	}
 	exp := time.UnixMilli(int64(binary.BigEndian.Uint64(raw)))
 	if !now.Before(exp) {
-		return errChallenge
+		return time.Time{}, errChallenge
+	}
+	c.mu.Lock()
+	_, seen := c.used[s]
+	c.mu.Unlock()
+	if seen {
+		return time.Time{}, errChallenge
+	}
+	return exp, nil
+}
+
+// claim checks a challenge and marks it used, atomically: of several
+// concurrent claims of one challenge, one succeeds. Callers claim only
+// after the signature verified with a registered key, so only key holders
+// can add to the used set.
+func (c *challenges) claim(app, s string, now time.Time) error {
+	exp, err := c.check(app, s, now)
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -203,14 +222,12 @@ func (p *Proxy) keyLogin(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		return
 	}
 
-	switch err := p.challenges.claim(a.name, challenge, p.now()); {
-	case errors.Is(err, errChallengeFull):
-		p.failure(r, fi, "claim key login challenge", err)
-		keyError(w, http.StatusServiceUnavailable, keyErrUnavailable, "try again later")
-		return
-	case err != nil:
+	badChallenge := func() {
 		p.audit(r, fi, "auth.key_login", audit.Failure, "reason", keyErrInvalidChallenge)
 		keyError(w, http.StatusBadRequest, keyErrInvalidChallenge, "the challenge is invalid, expired or used; get a new one")
+	}
+	if _, err := p.challenges.check(a.name, challenge, p.now()); err != nil {
+		badChallenge()
 		return
 	}
 
@@ -265,6 +282,18 @@ func (p *Proxy) keyLogin(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		return
 	case u.Kind != realm.KindService:
 		fail("not_service_account", "key_id", key.ID, "user_id", u.ID)
+		return
+	}
+
+	// Only now is the challenge marked used: a failed attempt leaves
+	// nothing behind, and a valid signature works once.
+	switch err := p.challenges.claim(a.name, challenge, p.now()); {
+	case errors.Is(err, errChallengeFull):
+		p.failure(r, fi, "claim key login challenge", err)
+		keyError(w, http.StatusServiceUnavailable, keyErrUnavailable, "try again later")
+		return
+	case err != nil:
+		badChallenge()
 		return
 	}
 

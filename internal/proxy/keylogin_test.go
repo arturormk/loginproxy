@@ -143,7 +143,7 @@ func TestKeyLoginRefusals(t *testing.T) {
 	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
 	strangerSigner, _ := ssh.NewSignerFromKey(stranger)
 
-	// Each challenge can be presented once, valid signature or not.
+	// A valid signature can be exchanged once.
 	c := e.challenge("api")
 	good := sign(t, m.signer, SignatureNamespace, c)
 	if r := e.exchange("api", c, good, nil); r.status != 200 {
@@ -151,11 +151,6 @@ func TestKeyLoginRefusals(t *testing.T) {
 	}
 	if r := e.exchange("api", c, good, nil); r.status != 400 || r.Error != "invalid_challenge" {
 		t.Errorf("replay: %d %s", r.status, r.raw)
-	}
-	c = e.challenge("api")
-	e.exchange("api", c, sign(t, strangerSigner, SignatureNamespace, c), nil)
-	if r := e.exchange("api", c, sign(t, m.signer, SignatureNamespace, c), nil); r.status != 400 {
-		t.Errorf("challenge reused after a failure: %d", r.status)
 	}
 
 	cases := []struct {
@@ -211,6 +206,28 @@ func TestKeyLoginRefusals(t *testing.T) {
 	before := e.downstreamHits()
 	if r := e.req("cli", "GET", keyPath, "", "", bearer(secret)); r.status != 200 || e.downstreamHits() != before+1 {
 		t.Errorf("cli: %d", r.status)
+	}
+}
+
+// TestFailedKeyLoginLeavesNoTrace: a failed attempt does not use the
+// challenge up. Only exchanges that verify with a registered key are
+// remembered, so unauthenticated clients cannot fill the used set.
+func TestFailedKeyLoginLeavesNoTrace(t *testing.T) {
+	e := newAuthEnv(t)
+	m := e.machine("agent")
+	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
+	ss, _ := ssh.NewSignerFromKey(stranger)
+	c := e.challenge("api")
+	e.exchange("api", c, sign(t, ss, SignatureNamespace, c), nil)
+	e.exchange("api", c, "garbage", nil)
+	if n := len(e.proxy.challenges.used); n != 0 {
+		t.Fatalf("failed attempts left %d challenges in the used set", n)
+	}
+	if r := e.exchange("api", c, sign(t, m.signer, SignatureNamespace, c), nil); r.status != 200 {
+		t.Fatalf("after failed attempts: %d %s", r.status, r.raw)
+	}
+	if n := len(e.proxy.challenges.used); n != 1 {
+		t.Errorf("used set holds %d challenges, want 1", n)
 	}
 }
 

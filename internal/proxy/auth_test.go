@@ -34,6 +34,7 @@ type echo struct {
 }
 
 type authEnv struct {
+	proxy    *Proxy
 	t        testing.TB
 	upstream string // the downstream server's URL
 	srv      *httptest.Server
@@ -193,6 +194,7 @@ func buildAuthEnv(t testing.TB, configTemplate string, mfa *realm.MFAOptions, do
 	e.audit = &syncBuf{}
 	h := New(cfg, Deps{Realms: realm.NewManager(e.realm), Sessions: e.sessions, Logger: logger,
 		Audit: audit.New(io.MultiWriter(e.logs, e.audit), false, audit.ClientFull).CountInto(e.metrics), Metrics: e.metrics})
+	e.proxy = h
 	e.srv = httptest.NewServer(h)
 	t.Cleanup(e.srv.Close)
 	return e
