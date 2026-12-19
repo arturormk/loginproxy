@@ -336,7 +336,10 @@ The pending cookie is named after the scope's session cookie with
 `SameSite=Strict`, never forwarded, and applications cannot set it.
 
 A valid `recovery_code` leads to `pending / totp_enrollment`: the user
-sets up a new authenticator, which replaces the old one.
+sets up a new authenticator, which replaces the old one. A login that
+replaces an authenticator, through a recovery code or an enrollment
+invitation, also ends every other session of the account, as a password
+change does.
 
 ### Code-only login (`totp`)
 

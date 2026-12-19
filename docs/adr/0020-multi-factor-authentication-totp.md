@@ -129,6 +129,10 @@ realms:
   disabled account, an MFA reset) also deletes its pending
   authentications, so a login started with a leaked password cannot be
   completed after the password was changed.
+- **Replacing a factor ends the other sessions.** After a lost phone,
+  whoever has it may also hold a session. A login that replaces the
+  factor, through a recovery code or an enrollment invitation, ends every
+  other session of the account, as a password change does.
 - **What a pending enrollment holds** is sealed as one record: the secret,
   and the enrollment invitation to consume or the prepared registration
   (username, Argon2id hash, invitation ID).

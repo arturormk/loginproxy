@@ -214,7 +214,8 @@ func secret32(s []byte) string { return totp.EncodeSecret(s) }
 
 func TestMFARecoveryCodeReenrolls(t *testing.T) {
 	e := newMFAEnv(t)
-	oldSecret, codes := enroll(t, e, &browser{e: e, route: "app"}, "ana")
+	thief := &browser{e: e, route: "app"}
+	oldSecret, codes := enroll(t, e, thief, "ana")
 
 	b := &browser{e: e, route: "app"}
 	b.post("/login", `{"username":"ana","password":"example-password"}`)
@@ -238,6 +239,17 @@ func TestMFARecoveryCodeReenrolls(t *testing.T) {
 	rep = b.post("/login", `{"otp":"`+nextCode(secret, 0)+`"}`)
 	if result(rep) != "success" || rep.echo.Headers[protocol.HeaderMethods] != "pwd,rec,otp" {
 		t.Fatalf("re-enrollment: %s %v", rep.raw, rep.echo.Headers)
+	}
+	// Whoever had the lost phone may hold a session: it has ended, the new
+	// one has not.
+	if rep := thief.send("GET", "/", "", ""); rep.echo.Headers[protocol.HeaderUserID] != "" {
+		t.Error("the other session survived the replacement")
+	}
+	if rep := b.send("GET", "/", "", ""); rep.echo.Headers[protocol.HeaderUserID] == "" {
+		t.Error("the new session was ended")
+	}
+	if !strings.Contains(e.audit.String(), "sessions_revoked=1") {
+		t.Error("ended sessions not audited")
 	}
 
 	// The old authenticator and the old recovery codes are gone.

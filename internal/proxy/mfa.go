@@ -200,7 +200,7 @@ func (p *Proxy) loginCodeOnly(w http.ResponseWriter, r *http.Request, a *app, fi
 		return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTPEnrollment,
 			[]string{session.MethodRecoveryCode}, remember, &enrollment{})
 	}
-	return p.completeLogin(w, r, a, fi, sess, u.ID, remember, []string{session.MethodOTP}, nil)
+	return p.completeLogin(w, r, a, fi, sess, u.ID, remember, []string{session.MethodOTP}, nil, false)
 }
 
 // loginInvitation starts an enrollment with an administrator's enrollment
@@ -481,7 +481,7 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		} else if err != nil {
 			return p.unavailable(w, r, fi, config.OpLogin, "complete pending authentication", err)
 		}
-		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), nil)
+		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), nil, false)
 
 	default: // enrollment confirmed
 		// Claim the attempt first: of two concurrent confirmations only
@@ -497,13 +497,17 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 			return p.unavailable(w, r, fi, config.OpLogin, "open enrollment secret", err)
 		}
 		var codes []string
+		// A factor replaced after a lost phone ends the account's other
+		// sessions, as a password change does: whoever has the phone may
+		// hold one.
+		replacing := e.InvitationID != "" || slices.Contains(pend.Methods, session.MethodRecoveryCode)
 		if e.InvitationID != "" {
 			codes, err = a.realm.EnrollWithInvitation(ctx, pend.UserID, e.InvitationID, e.Secret, code)
 		} else {
 			// Only a recovery code allows replacing a factor; otherwise the
 			// realm refuses if one was enrolled since the first step.
 			mode := realm.EnrollFirst
-			if slices.Contains(pend.Methods, session.MethodRecoveryCode) {
+			if replacing {
 				mode = realm.EnrollReplace
 			}
 			codes, err = a.realm.EnrollTOTP(ctx, pend.UserID, e.Secret, code, mode)
@@ -529,7 +533,7 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 			return p.unavailable(w, r, fi, config.OpLogin, "store enrolled factor", err)
 		}
 		p.audit(r, fi, "auth.mfa_enrolled", audit.Success, attrs...)
-		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), codes)
+		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), codes, replacing)
 	}
 }
 
@@ -594,8 +598,10 @@ func (p *Proxy) pendingGone(r *http.Request, a *app, fi *forwardInfo, attrs []an
 }
 
 // completeLogin starts the session of a login whose last step succeeded.
+// endOthers ends every other session of the account, after its factor was
+// replaced.
 func (p *Proxy) completeLogin(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session,
-	userID string, remember bool, methods []string, recoveryCodes []string) bool {
+	userID string, remember bool, methods []string, recoveryCodes []string, endOthers bool) bool {
 	ctx := r.Context()
 	u, err := a.realm.User(ctx, userID)
 	if err != nil {
@@ -610,8 +616,17 @@ func (p *Proxy) completeLogin(w http.ResponseWriter, r *http.Request, a *app, fi
 		return false
 	}
 	p.keepRecoveryCodes(ctx, a, fi, ns, recoveryCodes)
-	p.audit(r, fi, "auth.login", audit.Success, append([]any{"user_id", u.ID, "session_id", ns.ID,
-		"remember", ns.Remember, "methods", fi.methods}, replaced(sess)...)...)
+	attrs := []any{"user_id", u.ID, "session_id", ns.ID, "remember", ns.Remember, "methods", fi.methods}
+	if endOthers {
+		n, err := p.sessions.RevokeUser(ctx, a.realm.Name(), u.ID, ns.ID, session.ReasonMFAReplaced)
+		if err != nil {
+			// The new session stands; the others are reported, not hidden.
+			p.log.Error("could not end the other sessions after a factor was replaced",
+				"app", a.name, "user_id", u.ID, "err", err)
+		}
+		attrs = append(attrs, "sessions_revoked", n)
+	}
+	p.audit(r, fi, "auth.login", audit.Success, append(attrs, replaced(sess)...)...)
 	return true
 }
 

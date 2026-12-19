@@ -43,7 +43,7 @@ local API callers.
 | `auth.register` | success, failure, refused, error | failure: `invalid_invitation` (`detail`: `malformed`, `unknown`, `expired`, `revoked`, `used_up` or `wrong_application`, and `invitation_id` when known), `username_unavailable`, `invalid_username`, `password_policy` (with `detail`); success: `user_id`, `invitation_id`, `session_id` |
 | `auth.logout`, `auth.logout_all` | success, failure, refused, error | `sessions_revoked` for logout_all |
 | `auth.password` | success, failure, refused, error | failure: `unauthenticated`, `invalid_credentials` (with `detail`), `invalid_code` (with `detail`), `password_policy` (with `detail`); refused: `mfa_locked`; success: `sessions_revoked` (other sessions) |
-| `auth.login` with MFA | failure, refused | failure: `invalid_code` (`detail`: `wrong_code`, `replay`, `invalid_code`, `wrong_recovery_code`; `attempts_left`), `pending_expired`, `enrollment_closed`; refused: `mfa_locked` (`retry_after`); success adds `methods` |
+| `auth.login` with MFA | success, failure, refused | failure: `invalid_code` (`detail`: `wrong_code`, `replay`, `invalid_code`, `wrong_recovery_code`; `attempts_left`), `pending_expired`, `enrollment_closed`; refused: `mfa_locked` (`retry_after`); success adds `methods`, and `sessions_revoked` when the login replaced the authenticator |
 | `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp` or `totp_enrollment`), `operation` |
 | `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id` |
 | `auth.mfa_setup` | success | `format`: what the setup endpoint showed (never the content) |

@@ -157,6 +157,12 @@ func TestMFAEnrollmentInvitationLogin(t *testing.T) {
 	if e.realm.VerifyTOTP(ctx, u.ID, nextCode(old, 1)) == nil {
 		t.Error("old authenticator still works")
 	}
+	if rep := b.send("GET", "/", "", ""); rep.echo.Headers[protocol.HeaderUserID] != "" {
+		t.Error("the other session survived the replacement")
+	}
+	if rep := c.send("GET", "/", "", ""); rep.echo.Headers[protocol.HeaderUserID] != u.ID {
+		t.Error("the new session was ended")
+	}
 	if after, _ := e.realm.Invitation(ctx, inv.ID); after.State != realm.InvitationUsedUp {
 		t.Errorf("invitation %s", after.State)
 	}
