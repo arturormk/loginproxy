@@ -68,19 +68,23 @@ timer, and validates the configuration as the service user:
 Before each step it shows the commands it will run and asks: `y` runs
 the step, `n` skips it, `q` quits. Declining a step that later ones
 depend on (the build, the service user, the installation) stops the
-script. `--yes` answers yes to every step, for unattended runs: it
-keeps an existing `loginproxy.yaml` and replaces the other files, saving
-them first. Without `--yes`, the script needs a terminal.
+script. `--yes` answers yes to every step, for unattended runs; without
+it, the script needs a terminal.
 
-Running it again upgrades the binaries. When a configuration file it
-installs (`loginproxy.yaml`, the systemd units, the logrotate file, the
-NGINX snippet) exists and differs from the new version, it shows the
-diff and asks: keep the installed file (the default), overwrite it, or
-edit a copy of it in `$EDITOR` and install that. A replaced file is saved
-first under `/etc/loginproxy/replaced/<time>/`. It never touches an MFA
-key or your NGINX sites. With `--start` it restarts LoginProxy only after
-the new binaries accept the configuration. Application users and NGINX
-sites remain yours to set up.
+It installs in two steps:
+
+- **Program files** (the binaries, the systemd units, the documentation)
+  are always replaced by the new version. If an installed unit differs,
+  the differences are shown first. Keep local changes to a unit in a
+  drop-in (`systemctl edit loginproxy`), which upgrades leave alone.
+- **Configuration files** (`loginproxy.yaml`, the logrotate file, the
+  NGINX snippet and example site) are installed only if missing, and
+  never changed. If one differs from the new version, the script prints
+  the differences and the command to edit it by hand (`sudoedit FILE`).
+
+It never touches an MFA key or your NGINX sites. With `--start` it
+restarts LoginProxy only after the new binaries accept the
+configuration. Application users and NGINX sites remain yours to set up.
 
 By hand:
 
