@@ -179,6 +179,7 @@ const (
 	ReasonUserDisabled   = "user_disabled"
 	ReasonUserDeleted    = "user_deleted"
 	ReasonAdmin          = "admin"
+	ReasonMFAReset       = "mfa_reset"
 )
 
 // ErrNoSession means the token or ID does not designate a live session:
@@ -319,7 +320,7 @@ func (m *Manager) scan(row interface{ Scan(...any) error }) (Session, error) {
 		s.RevokedAt = &t
 	}
 	s.RevokeReason = reason.String
-	s.Methods = strings.Split(methods, ",")
+	s.Methods = splitMethods(methods)
 	if p, ok := m.pending(touchSession, s.ID); ok && p.After(s.LastSeenAt) {
 		s.LastSeenAt = p
 	}
@@ -427,8 +428,15 @@ func (m *Manager) Revoke(ctx context.Context, id, reason string) error {
 }
 
 // RevokeUser ends every session of a user in a realm, except exceptID if
-// it is not empty, and returns how many were revoked.
+// it is not empty, and returns how many were revoked. It also cancels the
+// user's pending authentications (ADR 0020): whatever made the sessions
+// end, such as a leaked password or a reset factor, applies to logins
+// still in progress.
 func (m *Manager) RevokeUser(ctx context.Context, realm, userID, exceptID, reason string) (int, error) {
+	if _, err := m.db.ExecContext(ctx,
+		"DELETE FROM pending_authentications WHERE realm = ? AND user_id = ?", realm, userID); err != nil {
+		return 0, err
+	}
 	res, err := m.db.ExecContext(ctx,
 		"UPDATE sessions SET revoked_at = ?, revoke_reason = ? WHERE realm = ? AND user_id = ? AND id != ? AND revoked_at IS NULL AND expires_at > ?",
 		ms(m.now()), reason, realm, userID, exceptID, ms(m.now()))

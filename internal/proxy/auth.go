@@ -487,6 +487,9 @@ func replaced(sess *session.Session) []any {
 // the forwarded request's identity all come from LoginProxy; the
 // application receives only its own fields, to create a profile.
 func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
+	if a.realm.UsesMFA() {
+		return p.registerMFA(w, r, a, fi, sess)
+	}
 	ctx := r.Context()
 	ipKey := p.ipKey(fi)
 	if p.throttled(w, r, fi, config.OpRegister, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
@@ -516,6 +519,26 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 	reg.Application = a.name
 
 	u, inv, err := a.realm.Register(ctx, reg)
+	if err != nil {
+		return p.registrationFailed(w, r, fi, ipKey, err)
+	}
+
+	// The account exists from here on, whatever happens to the session.
+	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, remember, []string{session.MethodPassword})
+	if !ok {
+		p.log.Error("account was registered but no session could be started; the user can log in",
+			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)
+		p.audit(r, fi, "auth.register", audit.Success, "user_id", u.ID, "invitation_id", inv.ID, "session", "not_started")
+		return false
+	}
+	fi.invitationID = inv.ID
+	p.audit(r, fi, "auth.register", audit.Success, append([]any{"user_id", u.ID, "session_id", ns.ID,
+		"invitation_id", inv.ID}, replaced(sess)...)...)
+	return true
+}
+
+// registrationFailed answers a registration that was not accepted.
+func (p *Proxy) registrationFailed(w http.ResponseWriter, r *http.Request, fi *forwardInfo, ipKey string, err error) bool {
 	var (
 		ie *realm.InvitationError
 		ue *realm.UsernameError
@@ -523,16 +546,7 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 	)
 	switch {
 	case errors.As(err, &ie):
-		lock := p.ipLimit.Fail(ipKey)
-		attrs := []any{"reason", reasonInvalidInvitation, "detail", ie.Reason}
-		if ie.InvitationID != "" {
-			attrs = append(attrs, "invitation_id", ie.InvitationID)
-		}
-		if lock > 0 {
-			attrs = append(attrs, "lockout", lock.String())
-		}
-		p.audit(r, fi, "auth.register", audit.Failure, attrs...)
-		fi.result, fi.reason = resultFailure, reasonInvalidInvitation
+		p.invitationFailed(r, fi, "auth.register", ipKey, ie)
 		return true
 	case errors.Is(err, realm.ErrUsernameTaken):
 		// Only someone holding a valid invitation gets this far. Counting
@@ -549,22 +563,8 @@ func (p *Proxy) register(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		p.audit(r, fi, "auth.register", audit.Failure, "reason", reasonPasswordPolicy, "detail", pe.Reason)
 		fi.result, fi.reason, fi.detail = resultFailure, reasonPasswordPolicy, pe.Reason
 		return true
-	case err != nil:
-		return p.unavailable(w, r, fi, config.OpRegister, "register", err)
 	}
-
-	// The account exists from here on, whatever happens to the session.
-	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, remember, []string{session.MethodPassword})
-	if !ok {
-		p.log.Error("account was registered but no session could be started; the user can log in",
-			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)
-		p.audit(r, fi, "auth.register", audit.Success, "user_id", u.ID, "invitation_id", inv.ID, "session", "not_started")
-		return false
-	}
-	fi.invitationID = inv.ID
-	p.audit(r, fi, "auth.register", audit.Success, append([]any{"user_id", u.ID, "session_id", ns.ID,
-		"invitation_id", inv.ID}, replaced(sess)...)...)
-	return true
+	return p.unavailable(w, r, fi, config.OpRegister, "register", err)
 }
 
 func (p *Proxy) logout(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {

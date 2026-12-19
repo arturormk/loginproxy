@@ -20,7 +20,7 @@ import (
 const mfaConfig = `
 server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
 mfa: {key_file: %[1]s/mfa.key}
-realms: {internal: {database: %[1]s/internal.sqlite, password: {min_length: 8}, authentication: password+totp}}
+realms: {internal: {database: %[1]s/internal.sqlite, password: {min_length: 8}, authentication: password+totp, registration: invitation}}
 sessions: {database: %[1]s/sessions.sqlite}
 session_scopes: {web: {realm: internal, remember_me: 30d}}
 login_rate_limit: {per_ip: 50, per_account: 3, lockout: 1m}
@@ -31,6 +31,7 @@ applications:
       login: "POST /login"
       logout: "POST /logout"
       password: "POST /password"
+      register: "POST /register"
       mfa_setup: "GET /mfa/setup"
   other: {session_scope: web, endpoints: {login: "POST /login", mfa_setup: "GET /mfa/setup"}}
 routes:
@@ -460,5 +461,35 @@ func TestMFAConcurrentConfirmation(t *testing.T) {
 	u, _ := e.realm.UserByName(context.Background(), "ana")
 	if len(codes) != realm.RecoveryCodeCount || e.realm.UseRecoveryCode(context.Background(), u.ID, codes[0]) != nil {
 		t.Errorf("winner's recovery codes do not work: %v", codes)
+	}
+}
+
+// Two enrollments started with the password while the account had no
+// factor: once one is confirmed, the other cannot replace it.
+func TestMFAEnrollmentCannotReplaceFactor(t *testing.T) {
+	e := newMFAEnv(t)
+	e.user("ana", "example-password")
+	owner := &browser{e: e, route: "app"}
+	other := &browser{e: e, route: "app"}
+	owner.post("/login", `{"username":"ana","password":"example-password"}`)
+	if rep := other.post("/login", `{"username":"ana","password":"example-password"}`); result(rep) != "pending totp_enrollment" {
+		t.Fatalf("second enrollment: %q", result(rep))
+	}
+	readSecret := func(b *browser) []byte {
+		text := b.send("GET", "/mfa/setup?format=text", "", "")
+		s, _ := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ReplaceAll(strings.TrimSpace(text.raw), " ", ""))
+		return s
+	}
+	ownerSecret, otherSecret := readSecret(owner), readSecret(other)
+	if rep := owner.post("/login", `{"otp":"`+nextCode(ownerSecret, 0)+`"}`); result(rep) != "success" {
+		t.Fatalf("owner enrollment: %q", result(rep))
+	}
+	rep := other.post("/login", `{"otp":"`+nextCode(otherSecret, 0)+`"}`)
+	if result(rep) != "failure invalid_credentials" || !strings.Contains(rep.setCookie(pendingName), "Max-Age=0") {
+		t.Fatalf("second enrollment confirmed: %q", result(rep))
+	}
+	u, _ := e.realm.UserByName(context.Background(), "ana")
+	if e.realm.VerifyTOTP(context.Background(), u.ID, nextCode(ownerSecret, 1)) != nil {
+		t.Error("owner's authenticator replaced")
 	}
 }

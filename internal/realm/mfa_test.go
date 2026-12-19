@@ -65,7 +65,7 @@ func enrolled(t *testing.T, r *Realm, c *clock, name string) (User, []byte, []st
 		t.Fatal(err)
 	}
 	secret := r.NewTOTPSecret()
-	codes, err := r.EnrollTOTP(ctx, u.ID, secret, totp.Code(secret, totp.Step(c.now())))
+	codes, err := r.EnrollTOTP(ctx, u.ID, secret, totp.Code(secret, totp.Step(c.now())), EnrollReplace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,13 +91,13 @@ func TestEnrollTOTP(t *testing.T) {
 	}
 	cur := totp.Code(secret, totp.Step(c.now()))
 	wrong := totp.Code(secret, totp.Step(c.now())+5)
-	if _, err := r.EnrollTOTP(ctx, u.ID, secret, wrong); reason(err) != "wrong_code" {
+	if _, err := r.EnrollTOTP(ctx, u.ID, secret, wrong, EnrollFirst); reason(err) != "wrong_code" {
 		t.Errorf("wrong code: %v", err)
 	}
-	if _, err := r.EnrollTOTP(ctx, u.ID, secret, "12345"); reason(err) != "invalid_code" {
+	if _, err := r.EnrollTOTP(ctx, u.ID, secret, "12345", EnrollFirst); reason(err) != "invalid_code" {
 		t.Errorf("malformed code: %v", err)
 	}
-	codes, err := r.EnrollTOTP(ctx, u.ID, secret, cur)
+	codes, err := r.EnrollTOTP(ctx, u.ID, secret, cur, EnrollFirst)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +121,24 @@ func TestEnrollTOTP(t *testing.T) {
 		t.Error("secret not encrypted")
 	}
 
+	// A first enrollment cannot replace a factor enrolled meanwhile, as
+	// when two enrollments began before either was confirmed; only a
+	// replacement can.
+	c.advance(totp.Period)
+	other := r.NewTOTPSecret()
+	if _, err := r.EnrollTOTP(ctx, u.ID, other, totp.Code(other, totp.Step(c.now())), EnrollFirst); reason(err) != "already_enrolled" {
+		t.Errorf("first enrollment over a factor: %v", err)
+	}
+	if err := r.VerifyTOTP(ctx, u.ID, totp.Code(secret, totp.Step(c.now()))); err != nil {
+		t.Errorf("factor replaced: %v", err)
+	}
+	c.advance(totp.Period)
+	if _, err := r.EnrollTOTP(ctx, u.ID, other, totp.Code(other, totp.Step(c.now())), EnrollReplace); err != nil {
+		t.Errorf("replacement: %v", err)
+	}
+
 	svc, _ := r.CreateServiceAccount(ctx, "robot")
-	if _, err := r.EnrollTOTP(ctx, svc.ID, secret, totp.Code(secret, totp.Step(c.now()))); !errors.Is(err, ErrServiceAccount) {
+	if _, err := r.EnrollTOTP(ctx, svc.ID, secret, totp.Code(secret, totp.Step(c.now())), EnrollReplace); !errors.Is(err, ErrServiceAccount) {
 		t.Errorf("service account enrolled: %v", err)
 	}
 }
@@ -313,6 +329,16 @@ func TestEnrollmentWindowAndReset(t *testing.T) {
 	}
 	if st.EnrollmentOpen(c.now().Add(15 * 24 * time.Hour)) {
 		t.Error("enrollment open after the deadline")
+	}
+	// A first enrollment confirmed after the deadline is refused, even if
+	// it began before.
+	{
+		c.advance(15 * 24 * time.Hour)
+		late := r.NewTOTPSecret()
+		if _, err := r.EnrollTOTP(ctx, u.ID, late, totp.Code(late, totp.Step(c.now())), EnrollFirst); reason(err) != "enrollment_closed" {
+			t.Errorf("enrollment after the deadline: %v", err)
+		}
+		c.advance(-15 * 24 * time.Hour)
 	}
 	if err := r.OpenEnrollment(ctx, u.ID, nil); err != nil {
 		t.Fatal(err)

@@ -24,16 +24,24 @@ trap cleanup EXIT
 mkdir "$D/run"
 
 # As examples/deployment/loginproxy.yaml, in the temporary directory, over
-# plain HTTP, plus a second application to limit a token to.
+# plain HTTP, plus a second application to limit a token to, and two
+# applications in realms with multi-factor authentication (ADR 0020).
+"$BIN/loginproxyctl" mfa keygen "$D/mfa.key" 2>/dev/null
 cat > "$D/lp.yaml" <<EOF
 server: {listen: "unix:$D/run/proxy.sock"}
 administration: {socket: "$D/run/admin.sock"}
 metrics: {listen: "unix:$D/run/metrics.sock"}
 audit: {file: "$D/audit.log"}
-realms: {team: {database: "$D/team.sqlite"}}
+mfa: {key_file: "$D/mfa.key"}
+realms:
+  team: {database: "$D/team.sqlite"}
+  vault: {database: "$D/vault.sqlite", authentication: password+totp, totp: {issuer: "Check"}}
+  kiosk: {database: "$D/kiosk.sqlite", authentication: totp}
 sessions: {database: "$D/sessions.sqlite"}
 session_scopes:
   notes: {realm: team, cookie: {secure: false}}
+  vault: {realm: vault, cookie: {secure: false}}
+  kiosk: {realm: kiosk, cookie: {secure: false}}
 applications:
   notes:
     session_scope: notes
@@ -42,16 +50,26 @@ applications:
     access_tokens: true
     endpoints: {login: "POST /login", logout: "POST /logout"}
   other: {session_scope: notes, access_tokens: true}
+  vault:
+    session_scope: vault
+    endpoints: {login: "POST /login", logout: "POST /logout", mfa_setup: "GET /mfa/setup"}
+  kiosk:
+    session_scope: kiosk
+    endpoints: {login: "POST /login", mfa_setup: "GET /mfa/setup"}
 routes:
   notes: {application: notes, upstream: "unix:$D/run/notes.sock"}
   other: {application: other, upstream: "unix:$D/run/notes.sock"}
+  vault: {application: vault, upstream: "unix:$D/run/vault.sock"}
+  kiosk: {application: kiosk, upstream: "unix:$D/run/kiosk.sock"}
 EOF
 
 "$BIN/loginproxy" -config "$D/lp.yaml" >"$D/lp.log" 2>&1 & pids+=($!)
 "$BIN/refapp" -listen "unix:$D/run/notes.sock" -name notes >"$D/app.log" 2>&1 & pids+=($!)
+"$BIN/refapp" -listen "unix:$D/run/vault.sock" -name vault -auth password+totp >>"$D/app.log" 2>&1 & pids+=($!)
+"$BIN/refapp" -listen "unix:$D/run/kiosk.sock" -name kiosk -auth totp >>"$D/app.log" 2>&1 & pids+=($!)
 for _ in $(seq 100); do
     [ -S "$D/run/proxy.sock" ] && [ -S "$D/run/admin.sock" ] && [ -S "$D/run/notes.sock" ] &&
-        [ -S "$D/run/metrics.sock" ] && break
+        [ -S "$D/run/vault.sock" ] && [ -S "$D/run/kiosk.sock" ] && [ -S "$D/run/metrics.sock" ] && break
     sleep 0.1
 done
 if ! [ -S "$D/run/notes.sock" ] || ! [ -S "$D/run/admin.sock" ]; then echo "services did not start"; cat "$D"/*.log; exit 1; fi
@@ -145,6 +163,68 @@ holds "token limited to another application audited" audit_has '"reason":"wrong_
 holds "no passwords or tokens in the audit log" bash -c \
     "! grep -qE 'correct-horse|lpt1_|lps1_|alice' '$D/audit.log'"
 expect 1 "$(metric 'loginproxy_http_rejected_total{reason="cross_origin"}')" "cross-site write counted"
+# Multi-factor authentication (ADR 0020), as a browser does it. totp
+# computes codes like an authenticator app, with openssl.
+totp() { # totp BASE32SECRET [STEP_OFFSET]
+    local b32 hex counter mac off
+    b32=$(printf '%s' "$1" | tr -d ' \n' | tr a-z A-Z)
+    while [ $(( ${#b32} % 8 )) -ne 0 ]; do b32="$b32="; done
+    hex=$(printf '%s' "$b32" | base32 -d | xxd -p | tr -d '\n')
+    counter=$(( $(date +%s) / 30 + ${2:-0} ))
+    mac=$(printf '%016x' "$counter" | xxd -r -p | openssl dgst -sha1 -mac HMAC -macopt "hexkey:$hex" | awk '{print $NF}')
+    off=$(( 16#${mac:39:1} * 2 ))
+    printf '%06d\n' $(( (16#${mac:$off:8} & 0x7fffffff) % 1000000 ))
+}
+O='Origin: http://notes.test'
+echo 'correct-horse-battery' | ctl user create --realm vault bob --password-stdin >/dev/null
+export ROUTE=vault
+expect 200 "$(req /login -c "$D/vj" -b "$D/vj" -H "$O" --data-urlencode username=bob \
+    --data-urlencode password=correct-horse-battery)" "password+totp: the password leads to enrollment"
+holds "  ...with the QR code page and no session" bash -c \
+    "grep -q 'src=\"/mfa/setup\"' '$D/out' && ! grep -q 'lp-vault[^-]' '$D/hdr'"
+expect 200 "$(req /mfa/setup -b "$D/vj")" "  ...the QR code, answered by LoginProxy"
+holds "  ...as an SVG that can run nothing" bash -c \
+    "grep -qi '^content-type: image/svg+xml' '$D/hdr' && grep -qi \"^content-security-policy: default-src 'none'.*sandbox\" '$D/hdr'"
+req '/mfa/setup?format=text' -b "$D/vj" >/dev/null
+SECRET=$(cat "$D/out")
+expect 200 "$(req /login -c "$D/vj" -b "$D/vj" -H "$O" --data-urlencode otp="$(totp "$SECRET")" \
+    --data step=enroll)" "  ...the first code confirms it"
+holds "  ...and the recovery codes are offered" grep -q 'format=recovery-codes' "$D/out"
+expect 200 "$(req '/mfa/setup?format=recovery-codes' -b "$D/vj")" "  ...shown once"
+expect 10 "$(grep -cE '^[0-9A-Z]{5}-[0-9A-Z]{5}$' "$D/out")" "  ...ten of them"
+expect 404 "$(req '/mfa/setup?format=recovery-codes' -b "$D/vj")" "  ...and never again"
+req /whoami -b "$D/vj" >/dev/null
+holds "  ...signed in with password and code" grep -q '"methods": "pwd,otp"' "$D/out"
+expect 200 "$(req /login -c "$D/vj2" -b "$D/vj2" -H "$O" --data-urlencode username=bob \
+    --data-urlencode password=correct-horse-battery)" "password+totp: next login asks for a code"
+holds "  ...on the code page" grep -q 'Enter your code' "$D/out"
+CODE=$(totp "$SECRET" 1)
+expect 303 "$(req /login -c "$D/vj2" -b "$D/vj2" -H "$O" --data-urlencode otp="$CODE" --data step=code \
+    --data next=/whoami)" "  ...and the code signs in"
+req /login -c "$D/vj3" -b "$D/vj3" -H "$O" --data-urlencode username=bob \
+    --data-urlencode password=correct-horse-battery >/dev/null
+expect 401 "$(req /login -c "$D/vj3" -b "$D/vj3" -H "$O" --data-urlencode otp="$CODE" --data step=code)" \
+    "  ...but not twice"
+
+ctl user create --realm kiosk carol --no-password >/dev/null
+INV=$(ctl user mfa invite --realm kiosk carol 2>/dev/null)
+export ROUTE=kiosk
+expect 200 "$(req /login -c "$D/kj" -b "$D/kj" -H "$O" --data-urlencode username=carol \
+    --data-urlencode invitation="$INV")" "code-only: an enrollment invitation leads to enrollment"
+req '/mfa/setup?format=uri' -b "$D/kj" >/dev/null
+holds "  ...with an otpauth URI for the app" grep -q '^otpauth://totp/' "$D/out"
+KSECRET=$(sed -n 's/.*[?&]secret=\([A-Z2-7]*\).*/\1/p' "$D/out")
+expect 200 "$(req /login -c "$D/kj" -b "$D/kj" -H "$O" --data-urlencode otp="$(totp "$KSECRET")" \
+    --data step=enroll)" "  ...confirmed by the first code"
+expect 303 "$(req /login -c "$D/kj2" -b "$D/kj2" -H "$O" --data-urlencode username=carol \
+    --data-urlencode otp="$(totp "$KSECRET" 1)" --data next=/whoami)" "code-only: username and code sign in"
+req /whoami -b "$D/kj2" >/dev/null
+expect otp "$(field methods)" "  ...by code alone"
+unset ROUTE
+holds "enrollments audited" audit_has '"event":"auth.mfa_enrolled"'
+holds "no secrets, codes or invitations in the logs" bash -c \
+    "! grep -qF -e '$SECRET' -e '$KSECRET' -e '$INV' -e '$CODE' '$D/audit.log' '$D/lp.log'"
+
 B=$(ctl backup create --keep 3)
 holds "backup made" test -f "$B/manifest.json"
 holds "  ...and verifies" bash -c "$BIN/loginproxyctl backup verify $B >/dev/null"

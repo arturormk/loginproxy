@@ -72,6 +72,9 @@ func (s MFAState) EnrollmentOpen(now time.Time) bool {
 // UsesMFA reports whether the realm is configured with TOTP.
 func (r *Realm) UsesMFA() bool { return r.mfa != nil }
 
+// CodeOnly reports whether a username and a code alone log in.
+func (r *Realm) CodeOnly() bool { return r.mfa != nil && r.mfa.CodeOnly }
+
 func (r *Realm) enrollmentDeadline(now time.Time) *time.Time {
 	if r.mfa == nil || r.mfa.EnrollmentWindow <= 0 {
 		return nil
@@ -376,14 +379,21 @@ func (r *Realm) checkRecoveryCode(ctx context.Context, tx *sql.Tx, id, code stri
 // wrong_code) if not. It lets the caller claim the enrollment attempt
 // before EnrollTOTP stores it.
 func (r *Realm) CheckEnrollmentCode(secret []byte, code string) error {
+	_, err := r.enrollmentStep(secret, code)
+	return err
+}
+
+// enrollmentStep returns the time step at which code is valid for secret.
+func (r *Realm) enrollmentStep(secret []byte, code string) (int64, error) {
 	c, ok := totp.Normalize(code)
 	if !ok {
-		return &AuthError{Reason: "invalid_code"}
+		return 0, &AuthError{Reason: "invalid_code"}
 	}
-	if _, ok := totp.Verify(secret, c, r.now(), -1); !ok {
-		return &AuthError{Reason: "wrong_code"}
+	step, ok := totp.Verify(secret, c, r.now(), -1)
+	if !ok {
+		return 0, &AuthError{Reason: "wrong_code"}
 	}
-	return nil
+	return step, nil
 }
 
 // EnrollTOTP confirms an enrollment: code must be valid for secret, which
@@ -392,20 +402,17 @@ func (r *Realm) CheckEnrollmentCode(secret []byte, code string) error {
 // and its lockout and enrollment deadline are cleared. A wrong code is an
 // *AuthError with reason wrong_code and changes nothing; the caller limits
 // the attempts.
-func (r *Realm) EnrollTOTP(ctx context.Context, id string, secret []byte, code string) ([]string, error) {
+func (r *Realm) EnrollTOTP(ctx context.Context, id string, secret []byte, code string, mode EnrollMode) ([]string, error) {
 	if r.mfa == nil {
 		return nil, ErrMFAUnavailable
 	}
 	if _, err := ids.ParseUUID(id); err != nil {
 		return nil, ErrNotFound
 	}
-	c, ok := totp.Normalize(code)
-	if !ok {
-		return nil, &AuthError{Reason: "invalid_code", UserID: id}
-	}
-	step, ok := totp.Verify(secret, c, r.now(), -1)
-	if !ok {
-		return nil, &AuthError{Reason: "wrong_code", UserID: id}
+	step, err := r.enrollmentStep(secret, code)
+	if err != nil {
+		err.(*AuthError).UserID = id
+		return nil, err
 	}
 
 	tx, err := r.store.db.BeginTx(ctx, nil)
@@ -413,22 +420,42 @@ func (r *Realm) EnrollTOTP(ctx context.Context, id string, secret []byte, code s
 		return nil, err
 	}
 	defer tx.Rollback()
-	codes, err := r.enrollTx(ctx, tx, id, secret, step)
+	codes, err := r.enrollTx(ctx, tx, id, secret, step, mode)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	r.log.Info("totp enrolled", "user_id", id)
+	r.log.Info("totp enrolled", "user_id", id, "replaced", mode == EnrollReplace)
 	return codes, nil
 }
 
-// enrollTx stores a confirmed factor inside a transaction.
-func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, secret []byte, step int64) ([]string, error) {
+// EnrollMode says whether an enrollment may replace an existing factor.
+type EnrollMode int
+
+const (
+	// EnrollFirst stores a factor only for an account that has none and
+	// whose enrollment deadline has not passed. An enrollment that began
+	// with a password alone uses it: the account's state is checked again
+	// when the code is confirmed, so an enrollment started while the account
+	// had no factor cannot replace one enrolled in the meantime.
+	EnrollFirst EnrollMode = iota
+	// EnrollReplace stores the factor whatever the account has: after a
+	// recovery code, or with an administrator's enrollment invitation.
+	EnrollReplace
+)
+
+// enrollTx stores a confirmed factor inside a transaction. With
+// EnrollFirst it fails with AuthError reason "already_enrolled" or
+// "enrollment_closed".
+func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, secret []byte, step int64, mode EnrollMode) ([]string, error) {
 	var kind Kind
 	var status Status
-	err := tx.QueryRowContext(ctx, "SELECT kind, status FROM users WHERE id = ?", id).Scan(&kind, &status)
+	var enrollBy sql.NullInt64
+	var enrolled bool
+	err := tx.QueryRowContext(ctx, `SELECT kind, status, mfa_enroll_by,
+		EXISTS (SELECT 1 FROM mfa_totp WHERE user_id = users.id) FROM users WHERE id = ?`, id).Scan(&kind, &status, &enrollBy, &enrolled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -440,6 +467,14 @@ func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, secret []by
 	}
 	if status != StatusActive {
 		return nil, &AuthError{Reason: "disabled", UserID: id}
+	}
+	if mode == EnrollFirst {
+		if enrolled {
+			return nil, &AuthError{Reason: "already_enrolled", UserID: id}
+		}
+		if enrollBy.Valid && !r.now().Before(fromMillis(enrollBy.Int64)) {
+			return nil, &AuthError{Reason: "enrollment_closed", UserID: id}
+		}
 	}
 	now := toMillis(r.now())
 	if _, err := tx.ExecContext(ctx, `

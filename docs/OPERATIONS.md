@@ -47,6 +47,8 @@ local API callers.
 | `auth.mfa_pending` | success | a first factor passed: `user_id`, `pending_id`, `stage` (`totp` or `totp_enrollment`), `operation` |
 | `auth.mfa_enrolled`, `auth.mfa_recovery_used` | success | `user_id`, `pending_id` |
 | `auth.mfa_setup` | success | `format`: what the setup endpoint showed (never the content) |
+| `auth.login` and `auth.register` with invitations | failure | `invalid_invitation` (`detail`: as for registration, or `not_enrollment`, `not_registration`, `wrong_user`, `disabled`) |
+| `admin.user.mfa.reset`, `admin.user.mfa.invitation`, `admin.user.mfa.open`, `admin.user.mfa.unlock`, `admin.realm.mfa.open` | success, failure, error | `sessions_revoked` and `invitation_id` for reset; `within` for open |
 | any `auth.*` | refused | `reason=rate_limited` (`retry_after`) or `reason=malformed` (`problem`) |
 | any `auth.*` | error | `step`: what failed |
 | `token.rejected` | refused | `reason`: `invalid`, `wrong_scope`, `not_accepted`, `user_disabled`, `user_deleted` |
@@ -261,7 +263,37 @@ Every account without an authenticator enrolls at its next login. With
 `enrollment_window`, accounts created later must do so within that time.
 Sessions that existed before the switch continue until they end; revoke
 them (`loginproxyctl session revoke-all`) to make everyone sign in with a
-code at once.
+code at once. To set a deadline for the accounts that existed before the
+switch: `loginproxyctl user mfa open --realm internal --all --within 7d`.
+
+**Code-only realms** (`authentication: totp`) log in with a username and a
+code; their accounts have no password, and their applications no
+`password` endpoint. An account gets its first authenticator through a
+registration invitation or an enrollment invitation:
+
+```sh
+loginproxyctl user create --realm kiosk carol --no-password
+loginproxyctl user mfa invite --realm kiosk carol   # prints the token, once
+```
+
+Send the user a link such as `https://app.example/enroll#lpi1_…`; the
+login form posts the username and the token instead of a password.
+
+### Helping users
+
+| Situation | Command |
+|---|---|
+| What does the account have? | `loginproxyctl user mfa status --realm R NAME` |
+| Lost phone, has recovery codes | nothing: a recovery code leads the user to set up a new authenticator |
+| Lost phone and recovery codes, `password+totp` | `user mfa reset --realm R NAME`: the user enrolls again at the next login with the password |
+| Lost phone and recovery codes, `totp`, or the password may be known to someone else | `user mfa reset --realm R NAME --invitation`, and hand the user the token |
+| Enrollment deadline passed | `user mfa open --realm R NAME [--within 3d]` |
+| Locked out by wrong codes | `user mfa unlock --realm R NAME` |
+
+A reset deletes the authenticator and recovery codes, ends the account's
+sessions and any login in progress, and reopens enrollment. In code-only
+realms it always prints an enrollment invitation. Administrators never
+see a secret or a recovery code.
 
 ## Upgrades and database migrations
 

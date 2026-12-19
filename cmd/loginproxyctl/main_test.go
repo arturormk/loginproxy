@@ -36,10 +36,15 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	key, err := mfakey.Parse(mfakey.Generate())
+	if err != nil {
+		t.Fatal(err)
+	}
 	rl := realm.New("internal", st, realm.Options{
 		Usernames: realm.DefaultUsernamePolicy,
 		Passwords: password.Policy{MinLength: 8, MaxLength: 64},
 		Hasher:    hasher,
+		MFA:       &realm.MFAOptions{Key: key, Issuer: "Example"},
 	})
 	mgr := realm.NewManager(rl)
 	t.Cleanup(func() { mgr.Close() })
@@ -484,5 +489,63 @@ func TestMFAKeygen(t *testing.T) {
 	}
 	if code := run(context.Background(), []string{"mfa", "keygen"}, e); code != 2 {
 		t.Errorf("missing argument: %d", code)
+	}
+}
+
+func TestUserMFA(t *testing.T) {
+	h := newHarness(t)
+	if r := h.call("", true, []string{"example-password", "example-password"}, "user", "create", "--realm", "internal", "ana"); r.code != 0 {
+		t.Fatalf("create: %+v", r)
+	}
+	r := h.call("", false, nil, "user", "mfa", "status", "--realm", "internal", "ana")
+	if r.code != 0 || !strings.Contains(r.stdout, "authenticator:  none") || !strings.Contains(r.stdout, "next login with the password") {
+		t.Errorf("status: %+v", r)
+	}
+
+	// An invitation's token alone goes to stdout.
+	r = h.call("", false, nil, "user", "mfa", "invite", "--realm", "internal", "ana", "--expires", "2d")
+	token := strings.TrimSpace(r.stdout)
+	if r.code != 0 || !strings.HasPrefix(token, realm.InvitationPrefix) || strings.Contains(token, "\n") || !strings.Contains(r.stderr, "cannot be shown again") {
+		t.Fatalf("invite: %+v", r)
+	}
+	u, _ := h.realm.UserByName(context.Background(), "ana")
+	if _, _, err := h.realm.CheckEnrollmentInvitation(context.Background(), "ana", token); err != nil {
+		t.Errorf("token does not work: %v", err)
+	}
+
+	r = h.call("", false, nil, "user", "mfa", "reset", "--realm", "internal", "--id", u.ID, "--invitation")
+	if r.code != 0 || !strings.HasPrefix(strings.TrimSpace(r.stdout), realm.InvitationPrefix) || !strings.Contains(r.stderr, "session(s) were ended") {
+		t.Errorf("reset: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "mfa", "reset", "--realm", "internal", "ana")
+	if r.code != 0 || r.stdout != "" || !strings.Contains(r.stderr, "next login with its password") {
+		t.Errorf("reset without invitation: %+v", r)
+	}
+
+	r = h.call("", false, nil, "user", "mfa", "open", "--realm", "internal", "ana", "--within", "3d")
+	if r.code != 0 || !strings.Contains(r.stdout, "can enroll an authenticator until") {
+		t.Errorf("open: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "mfa", "open", "--realm", "internal", "--all", "--json")
+	if r.code != 0 || !strings.Contains(r.stdout, `"accounts": 1`) {
+		t.Errorf("open all: %+v", r)
+	}
+	r = h.call("", false, nil, "user", "mfa", "unlock", "--realm", "internal", "ana")
+	if r.code != 0 || !strings.Contains(r.stdout, "cleared the failed-code lockout") {
+		t.Errorf("unlock: %+v", r)
+	}
+
+	for _, args := range [][]string{
+		{"user", "mfa"},
+		{"user", "mfa", "frobnicate", "--realm", "internal", "ana"},
+		{"user", "mfa", "status", "--realm", "internal"},
+		{"user", "mfa", "open", "--realm", "internal", "--all", "ana"},
+	} {
+		if r := h.call("", false, nil, args...); r.code != 2 {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+	if r := h.call("", false, nil, "user", "mfa", "status", "--realm", "internal", "nobody"); r.code != 1 || !strings.Contains(r.stderr, "no such user") {
+		t.Errorf("unknown user: %+v", r)
 	}
 }

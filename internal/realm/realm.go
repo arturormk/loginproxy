@@ -99,6 +99,9 @@ type MFAOptions struct {
 	// EnrollmentWindow, if positive, is how long a new or reset account
 	// may take to enroll.
 	EnrollmentWindow time.Duration
+	// CodeOnly is set in realms whose authentication is "totp": a username
+	// and a code log in, and passwords are not used.
+	CodeOnly bool
 }
 
 // Realm provides the account operations of one realm.

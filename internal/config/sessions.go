@@ -374,8 +374,8 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		p.add("%s.endpoints.register: realm %q does not allow registration (set realms.%s.registration: invitation)",
 			where, a.RealmName, a.RealmName)
 	}
-	if rc != nil && rc.UsesTOTP() && a.Endpoints.Register != "" {
-		p.add("%s.endpoints.register: registration in a realm that uses TOTP is not supported yet", where)
+	if rc != nil && rc.Authentication == AuthTOTP && a.Endpoints.Password != "" {
+		p.add("%s.endpoints.password: realm %q logs in with codes alone; its accounts have no password", where, a.RealmName)
 	}
 	if a.Endpoints.MFASetup != "" && rc != nil && !rc.UsesTOTP() {
 		p.add("%s.endpoints.mfa_setup: realm %q does not use TOTP", where, a.RealmName)

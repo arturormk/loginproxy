@@ -33,6 +33,8 @@
 //	POST   /v1/backups                             {"keep"?} -> {"path", "manifest", "pruned"}
 //	GET    /v1/backups                             -> {"directory", "backups"}
 //
+// Multi-factor administration is listed in mfa.go.
+//
 // POST .../users accepts "kind": "service" to create a service account,
 // which has no password and authenticates only with access tokens.
 //
@@ -123,6 +125,7 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("DELETE /v1/application-keys/{id}", s.withSessions(s.revokeAppKey))
 	s.mux.HandleFunc("POST /v1/backups", s.withBackups(s.createBackup))
 	s.mux.HandleFunc("GET /v1/backups", s.withBackups(s.listBackups))
+	s.registerMFA()
 	return s
 }
 
@@ -411,7 +414,9 @@ func classify(err error) (code, reason, message string, status int) {
 	case errors.Is(err, session.ErrNoToken):
 		return "token_not_found", "", "no such access token", http.StatusNotFound
 	case errors.Is(err, realm.ErrServiceAccount):
-		return "service_account", "", "service accounts have no password", http.StatusUnprocessableEntity
+		return "service_account", "", "service accounts have no password or second factor", http.StatusUnprocessableEntity
+	case errors.Is(err, realm.ErrMFAUnavailable):
+		return "mfa_not_enabled", "", "the realm does not use TOTP", http.StatusConflict
 	case errors.As(err, &te):
 		return "invalid_token_request", te.Reason, te.Message, http.StatusUnprocessableEntity
 	case errors.Is(err, realm.ErrInvitationNotFound):

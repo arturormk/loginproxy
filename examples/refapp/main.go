@@ -17,6 +17,7 @@
 //	POST /logout-all  LoginProxy "log out everywhere" endpoint
 //	GET  /account     password change form; POST /password renders the result
 //	GET  /register    registration form; POST /register renders the result
+//	GET  /enroll      form for an enrollment invitation (/enroll#lpi1_...)
 //	GET  /profile     the application's own profile, created on first sight
 //	GET  /prefs       the session variables received; POST /prefs sets them
 //
@@ -52,10 +53,16 @@ const (
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8081", `"host:port" or "unix:/path"`)
 	name := flag.String("name", "refapp", "name shown in responses, to tell instances apart")
+	auth := flag.String("auth", authPassword, "the realm's authentication: password, password+totp or totp")
 	flag.Parse()
+	switch *auth {
+	case authPassword, authPasswordTOTP, authTOTP:
+	default:
+		log.Fatalf("-auth must be %s, %s or %s", authPassword, authPasswordTOTP, authTOTP)
+	}
 
 	mux := http.NewServeMux()
-	app := &app{name: *name}
+	app := &app{name: *name, auth: *auth}
 	mux.HandleFunc("/", app.index)
 	mux.HandleFunc("/whoami", app.whoami)
 	mux.HandleFunc("/headers", app.headers)
@@ -70,6 +77,7 @@ func main() {
 	mux.HandleFunc("GET /account", app.account)
 	mux.HandleFunc("POST /password", app.password)
 	mux.HandleFunc("/register", app.register)
+	mux.HandleFunc("GET /enroll", app.enroll)
 	mux.HandleFunc("GET /profile", app.profile)
 	mux.HandleFunc("/prefs", app.prefs)
 
@@ -104,6 +112,7 @@ func logRequests(h http.Handler) http.Handler {
 
 type app struct {
 	name     string
+	auth     string
 	profiles profiles
 }
 
@@ -114,6 +123,7 @@ type identity struct {
 	SessionID      string `json:"session_id,omitempty"`
 	Credential     string `json:"credential,omitempty"` // session or access_token
 	UserKind       string `json:"user_kind,omitempty"`  // person or service
+	Methods        string `json:"methods,omitempty"`    // pwd, otp, rec, token
 	Host           string `json:"host"`
 	ForwardedFor   string `json:"forwarded_for,omitempty"`
 	ForwardedProto string `json:"forwarded_proto,omitempty"`
@@ -128,6 +138,7 @@ func (a *app) identity(r *http.Request) identity {
 		SessionID:      r.Header.Get(headerSessionID),
 		Credential:     r.Header.Get(headerCredential),
 		UserKind:       r.Header.Get(headerUserKind),
+		Methods:        r.Header.Get(headerMethods),
 		Host:           r.Host,
 		ForwardedFor:   r.Header.Get("X-Forwarded-For"),
 		ForwardedProto: r.Header.Get("X-Forwarded-Proto"),

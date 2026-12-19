@@ -1,6 +1,6 @@
 # ADR 0020 — Multi-factor authentication with TOTP and two-step login
 
-- Status: accepted; `password+totp` implemented, the rest in progress
+- Status: accepted; implemented
 - Date: 2026-12-19
 
 ## Context
@@ -116,6 +116,22 @@ realms:
   authentication, and only then stores the factor. Of two concurrent
   confirmations only one can store it; otherwise the recovery codes shown
   to one could be replaced by the other's.
+- **Re-checking at confirmation.** The enrollment stage is decided at
+  the first step, but the account's state is checked again in the
+  transaction that stores the factor. An enrollment that began with a
+  password alone is refused if the account has enrolled since, or its
+  deadline has passed; otherwise someone holding the password could start
+  an enrollment and complete it after the owner enrolled, replacing the
+  owner's authenticator. Only an enrollment reached through a recovery
+  code, or an administrator's enrollment invitation, replaces a factor.
+- **Ending sessions ends logins in progress.** Whatever ends an
+  account's sessions (log out everywhere, a password change or reset, a
+  disabled account, an MFA reset) also deletes its pending
+  authentications, so a login started with a leaked password cannot be
+  completed after the password was changed.
+- **What a pending enrollment holds** is sealed as one record: the secret,
+  and the enrollment invitation to consume or the prepared registration
+  (username, Argon2id hash, invitation ID).
 - **Last login** is recorded when the second step completes, not when the
   password is checked.
 
@@ -351,7 +367,8 @@ refusal of bearer tokens.
 |---|---|
 | `mfa keygen` | create the key file |
 | `user mfa status <user>` | show the account's factor state |
-| `user mfa reset <user> [--invitation]` | delete the secret and recovery codes, end the user's sessions, reopen enrollment; with `--invitation`, which is implied in `totp` realms, print an enrollment invitation |
+| `user mfa reset <user> [--invitation]` | delete the secret and recovery codes, end the user's sessions and logins in progress, reopen enrollment; with `--invitation`, which is implied in `totp` realms, print an enrollment invitation |
+| `user mfa invite <user>` | print an enrollment invitation without a reset, for example for a new account of a `totp` realm |
 | `user mfa open <user>\|--all [--within <duration>]` | reopen enrollment, or set a deadline for it |
 | `user mfa unlock <user>` | clear the persistent failure lockout |
 
@@ -369,7 +386,8 @@ or secrets:
 - `auth.mfa_recovery_used`
 - `auth.mfa_setup`: the QR code, URI, secret or recovery codes were shown;
   with the format, never the content
-- `auth.mfa_reset` *(with the administration commands)*
+- `admin.user.mfa.reset`, `admin.user.mfa.invitation`,
+  `admin.user.mfa.open`, `admin.user.mfa.unlock`, `admin.realm.mfa.open`
 
 ## Alternatives considered
 

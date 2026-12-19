@@ -154,3 +154,20 @@ func TestSessionMethods(t *testing.T) {
 		t.Error("session without methods created")
 	}
 }
+
+func TestRevokeUserCancelsPending(t *testing.T) {
+	m, _ := newManager(t)
+	p, token := newPending(t, m, StageTOTPEnrollment)
+	if _, err := m.RevokeUser(ctx, p.Realm, p.UserID+"-not", "", ReasonAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.GetPending(ctx, "web", token); err != nil {
+		t.Fatalf("another user's revocation cancelled it: %v", err)
+	}
+	if _, err := m.RevokeUser(ctx, p.Realm, p.UserID, "", ReasonAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.GetPending(ctx, "web", token); !errors.Is(err, ErrNoPending) {
+		t.Errorf("pending authentication survived: %v", err)
+	}
+}

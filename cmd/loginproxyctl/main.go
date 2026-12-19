@@ -49,6 +49,23 @@ commands:
   user enable  --realm R (NAME | --id ID)
   user disable --realm R (NAME | --id ID)
   user delete  --realm R (NAME | --id ID) [--yes]
+  user mfa status --realm R (NAME | --id ID)
+                                           show the account's authenticator,
+                                           recovery codes and lockout
+  user mfa reset  --realm R (NAME | --id ID) [--invitation] [--expires 7d]
+                                           delete the authenticator and recovery
+                                           codes and end the sessions; the user
+                                           enrolls again; --invitation (implied in
+                                           totp realms) prints an enrollment
+                                           invitation on stdout, once
+  user mfa invite --realm R (NAME | --id ID) [--expires 7d]
+                                           print an enrollment invitation on
+                                           stdout, once
+  user mfa open   --realm R (NAME | --id ID | --all) [--within 7d]
+                                           reopen enrollment through the password,
+                                           with a deadline if --within is given
+  user mfa unlock --realm R (NAME | --id ID)
+                                           clear the failed-code lockout
   session list [--realm R [NAME | --id ID]] [--all]
                                            list active sessions (--all: also
                                            ended ones not yet purged)
@@ -310,6 +327,9 @@ func realmList(ctx context.Context, args []string, e *env) error {
 }
 
 func userCmd(ctx context.Context, sub string, args []string, e *env) error {
+	if sub == "mfa" {
+		return userMFACmd(ctx, args, e)
+	}
 	o, err := parse("user "+sub, args, e, func(o *opts) {
 		o.fs.StringVar(&o.realm, "realm", "", "")
 		switch sub {

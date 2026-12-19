@@ -46,9 +46,16 @@ type fixture struct {
 	sessions *session.Manager
 	socket   string
 	logs     *syncBuffer
+	realms   *realm.Manager
 }
 
 func start(t *testing.T) *fixture {
+	t.Helper()
+	return startWith(t, nil)
+}
+
+// startWith starts the server with multi-factor options for some realms.
+func startWith(t *testing.T, mfa map[string]*realm.MFAOptions) *fixture {
 	t.Helper()
 	dir := t.TempDir()
 	logs := &syncBuffer{}
@@ -68,6 +75,7 @@ func start(t *testing.T) *fixture {
 			Passwords: password.Policy{MinLength: 8, MaxLength: 64},
 			Hasher:    hasher,
 			Logger:    logger,
+			MFA:       mfa[name],
 		}))
 	}
 	mgr := realm.NewManager(realms...)
@@ -96,7 +104,7 @@ func start(t *testing.T) *fixture {
 	srv := &http.Server{Handler: NewServer(mgr, sm, logger).SetApplications(apps).SetAudit(audit.New(logs, false, audit.ClientFull)), ConnContext: unixsock.ConnContext}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
-	return &fixture{client: NewClient(socket), sessions: sm, socket: socket, logs: logs}
+	return &fixture{client: NewClient(socket), sessions: sm, socket: socket, logs: logs, realms: mgr}
 }
 
 func apiCode(err error) string {

@@ -138,6 +138,12 @@ Known and accepted for version 1.0:
   NIST SP 800-63B suggests 15 characters for single-factor passwords. Set
   `password.min_length` accordingly, or use `password+totp`. Passkeys are
   not supported yet.
+- **Code-only realms (`authentication: totp`) have one factor:** the
+  phone. A six-digit code is guessable only through the persistent
+  lockout (about one guess a day after the first few), but whoever holds
+  the phone, or a copy of its secret, holds the account. Use them for
+  low-risk applications, or where a password is impractical; prefer
+  `password+totp`.
 - **TOTP codes can be phished,** like passwords: a fake login page can
   relay a code within its 30 seconds. Only passkeys would prevent that.
 - **Rate limiting is per process and in memory.** It resets on restart.

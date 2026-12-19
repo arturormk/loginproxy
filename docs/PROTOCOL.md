@@ -267,11 +267,10 @@ requests are not checked.
 The protocol decided in
 [ADR 0020](adr/0020-multi-factor-authentication-totp.md).
 
-**Status:** `password+totp` realms are implemented: two-step login,
-enrollment, recovery codes and password change. Code-only realms
-(`totp`), registration in TOTP realms and enrollment invitations are
-**not implemented yet**: the configuration refuses them. Their parts
-below are marked *(planned)*.
+Applications see it only through the headers and fields below; the
+secrets and codes never reach them. The reference app
+(`examples/refapp`, run with `-auth password+totp` or `-auth totp`) has
+every page this section asks for.
 
 ### Realm policy
 
@@ -281,7 +280,7 @@ Each realm sets `authentication`:
 |---|---|
 | `password` (default) | a password, as described above |
 | `password+totp` | a password, then a TOTP code (two-step login) |
-| `totp` *(planned)* | a username and a TOTP code |
+| `totp` | a username and a TOTP code; accounts have no password |
 
 Codes come from any standard TOTP authenticator app, such as Microsoft
 Authenticator or Synology Secure SignIn. Access tokens are unaffected.
@@ -292,14 +291,18 @@ Authenticator or Synology Secure SignIn. Access tokens are unaffected.
 |---|---|
 | `X-Auth-Result` | adds `pending`: the login is not finished, and no session exists yet |
 | `X-Auth-Pending` | with `pending`: `totp` (ask for a code) or `totp_enrollment` (show the enrollment page) |
-| `X-Auth-Result-Reason` | adds `invalid_code`, `pending_expired`, `enrollment_closed` |
+| `X-Auth-Result-Reason` | adds `invalid_code`, `pending_expired`, `enrollment_closed`; and `invalid_invitation` for `login` |
 | `X-Auth-Methods` | on every session-authenticated request: comma-separated `pwd`, `otp`, `rec` (recovery code); `token` for access tokens |
 | `X-Auth-Recovery-Codes` | `available` on the success that completes an enrollment |
 
 | Operation | Credential fields added (removed before forwarding) |
 |---|---|
-| `login` | `otp`, `recovery_code` (strings); `invitation` *(planned)* |
+| `login` | `otp`, `recovery_code`, `invitation` (strings) |
+| `register` | `otp` (string) |
 | `password` | `otp` (string), in `password+totp` realms |
+
+In `totp` realms the configuration refuses a `password` endpoint, and
+`register` takes no `password`.
 
 ### Two-step login (`password+totp`)
 
@@ -335,13 +338,19 @@ The pending cookie is named after the scope's session cookie with
 A valid `recovery_code` leads to `pending / totp_enrollment`: the user
 sets up a new authenticator, which replaces the old one.
 
-### Code-only login (`totp`) *(planned)*
+### Code-only login (`totp`)
 
 - The form POSTs `username` and `otp` to `login`, and login takes a
-  single step. A `password` field is rejected with 400.
+  single step. A wrong code, an unknown username and an account without
+  an authenticator all give `failure / invalid_credentials`. A `password`
+  field is rejected with 400.
+- `username` and `recovery_code` lead to `pending / totp_enrollment`: the
+  user sets up a new authenticator, then POSTs its first `otp`.
 - Repeated wrong codes lock the account for a growing time, up to a day;
   LoginProxy answers such attempts with 429. The lockout is per account
   and survives restarts.
+- An account gets its first authenticator through an enrollment
+  invitation or a registration (below).
 
 ### Enrollment
 
@@ -365,16 +374,30 @@ browser. Your application's server never receives it.
 - The user confirms the enrollment by POSTing the first code as `otp` to
   the endpoint that started the flow. A `recovery_code` does not confirm
   an enrollment.
-- *(planned)* **Registration** in a TOTP realm ends in `pending / totp_enrollment`.
-  The account is created only when the first code is confirmed. The
-  success response then carries `X-Auth-Invitation-Id` as usual.
-- *(planned)* **Enrollment invitations** come from administrators and let an
-  existing account enroll, for example after a lost phone. The login form
-  POSTs `username` and `invitation` (no password), which leads to
-  `pending / totp_enrollment`. As with registration links, carry the
-  token in the URL fragment.
+- **Registration** in a TOTP realm checks `username`, `password` (not in
+  `totp` realms) and `invitation` as usual, then ends in
+  `pending / totp_enrollment` instead of a session. The page POSTs the
+  first `otp`, alone, to the `register` endpoint. The account is created
+  only then, so an abandoned registration leaves no account and uses no
+  invitation. The success response carries `X-Auth-Invitation-Id` as
+  usual, and the failures of registration (`invalid_invitation`,
+  `username_unavailable`) if the invitation or the name was taken in
+  between. Fields other than credentials, such as a display name, are
+  forwarded with the first step only.
+- **Enrollment invitations** come from administrators
+  (`loginproxyctl user mfa invite` or `reset`) and let an existing
+  account enroll, for example after a lost phone. The login form POSTs
+  `username` and `invitation` (no password), which leads to
+  `pending / totp_enrollment`; the new authenticator replaces any old one.
+  An invitation that is not valid for that account gives
+  `failure / invalid_invitation`. As with registration links, carry the
+  token in the URL fragment. A login completed this way reports
+  `X-Auth-Methods: otp`.
 - **`enrollment_closed`:** the account's enrollment deadline has passed.
   Tell the user to contact an administrator.
+- Keep a hidden field on the code and enrollment pages saying which one
+  it is: a failure with `invalid_code` carries no `X-Auth-Pending`, and
+  the application shows the same page again.
 
 ### Password change
 

@@ -74,7 +74,7 @@ func scanPending(row *sql.Row) (Pending, error) {
 	if err != nil {
 		return Pending{}, err
 	}
-	p.Methods = strings.Split(methods, ",")
+	p.Methods = splitMethods(methods)
 	p.CreatedAt, p.ExpiresAt = fromMS(created), fromMS(expires)
 	return p, nil
 }
@@ -224,4 +224,12 @@ func (m *Manager) purgePending(ctx context.Context) error {
 	}
 	_, err := m.db.ExecContext(ctx, "DELETE FROM recovery_code_reveals WHERE expires_at <= ?", now)
 	return err
+}
+
+// splitMethods parses a stored list of methods; "" is the empty list.
+func splitMethods(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, ",")
 }

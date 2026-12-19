@@ -232,7 +232,6 @@ func TestAccountsSectionsReject(t *testing.T) {
 		{"unknown realm key", "realms: {r: {database: /x/r.sqlite, approval_queue: true}}", "field approval_queue not found"},
 		{"open registration", "realms: {r: {database: /x/r.sqlite, registration: open}}", "not supported yet"},
 		{"bad registration", "realms: {r: {database: /x/r.sqlite, registration: anyone}}", "must be admin or invitation"},
-		{"totp not enforced", "mfa: {key_file: /etc/lp/mfa.key}\nrealms: {r: {database: /x/r.sqlite, authentication: totp}}", "not supported yet"},
 		{"bad authentication", "realms: {r: {database: /x/r.sqlite, authentication: sms}}", "must be password, password+totp or totp"},
 		{"totp block in password realm", "realms: {r: {database: /x/r.sqlite, totp: {issuer: X}}}", "only used with"},
 		{"relative app api socket", "application_api: {socket: app.sock}", "application_api.socket"},
@@ -435,8 +434,6 @@ routes:
 }
 
 func TestTOTPConfig(t *testing.T) {
-	codeOnlyEnforced = true
-	t.Cleanup(func() { codeOnlyEnforced = false })
 	head := "server: {listen: \"unix:/run/lp/proxy.sock\"}\napplications: {a: {}}\nroutes: {a: {application: a, upstream: \"http://127.0.0.1:1\"}}\n"
 
 	cfg, err := Parse([]byte(head + `
@@ -502,6 +499,11 @@ routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
 		t.Errorf("unexpected warning: %s", w)
 	}
 
+	// Registration in a TOTP realm is accepted.
+	if _, err := Parse([]byte(base + `applications: {a: {session_scope: s, endpoints: {register: "POST /join", mfa_setup: "GET /mfa/setup"}}}`)); err != nil {
+		t.Errorf("registration in a TOTP realm: %v", err)
+	}
+
 	cfg, err = Parse([]byte(base + `applications: {a: {session_scope: s, endpoints: {login: "POST /login"}}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -513,10 +515,9 @@ routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
 	for _, c := range []struct{ name, yaml, want string }{
 		{"setup as POST", `applications: {a: {session_scope: s, endpoints: {mfa_setup: "POST /mfa"}}}`, `must be "GET /path"`},
 		{"setup in password realm", `applications: {a: {session_scope: p, endpoints: {mfa_setup: "GET /mfa"}}}`, `realm "plain" does not use TOTP`},
-		{"register in TOTP realm", `applications: {a: {session_scope: s, endpoints: {register: "POST /join"}}}`, "not supported yet"},
 		{"setup collides", `applications: {a: {session_scope: s, endpoints: {login: "POST /x", mfa_setup: "GET /x"}}}`, ""},
 		{"pending cookie collides", "session_scopes: {t: {realm: internal, cookie: {name: __Host-lp-s-pending}}}\napplications: {a: {}}", "also used by session scope"},
-		{"code-only not yet", "realms: {k: {database: /x/k.sqlite, authentication: totp}}\napplications: {a: {}}", "not supported yet"},
+		{"password in code-only realm", "realms: {k: {database: /x/k.sqlite, authentication: totp}}\napplications: {a: {}}", "its accounts have no password"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			doc := base + c.yaml
@@ -524,7 +525,9 @@ routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
 				doc = strings.Replace(base, "session_scopes: {s: {realm: internal}, p: {realm: plain}}", "session_scopes: {s: {realm: internal}, p: {realm: plain}, t: {realm: internal, cookie: {name: __Host-lp-s-pending}}}", 1) + "applications: {a: {}}"
 			}
 			if strings.HasPrefix(c.yaml, "realms:") {
-				doc = strings.Replace(base, "  plain: {database: /var/lib/lp/plain.sqlite}", "  plain: {database: /var/lib/lp/plain.sqlite}\n  k: {database: /x/k.sqlite, authentication: totp}", 1) + "applications: {a: {}}"
+				doc = strings.Replace(base, "  plain: {database: /var/lib/lp/plain.sqlite}", "  plain: {database: /var/lib/lp/plain.sqlite}\n  k: {database: /x/k.sqlite, authentication: totp}", 1) +
+					"session_scopes: {k: {realm: k}}\n" + `applications: {a: {session_scope: k, endpoints: {password: "POST /pw"}}}`
+				doc = strings.Replace(doc, "session_scopes: {s: {realm: internal}, p: {realm: plain}}\n", "", 1)
 			}
 			_, err := Parse([]byte(doc))
 			if c.want == "" {

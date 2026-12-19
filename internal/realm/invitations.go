@@ -60,6 +60,10 @@ type Invitation struct {
 	// UserIDs lists the accounts registered with the invitation, oldest
 	// first. Filled in by single-invitation lookups only.
 	UserIDs []string `json:"user_ids,omitempty"`
+	// EnrollmentFor is set on enrollment invitations (ADR 0020): the
+	// account that may enroll an authenticator with it. Such invitations
+	// never register accounts.
+	EnrollmentFor string `json:"enrollment_for,omitempty"`
 }
 
 // Active reports whether the invitation can still be used.
@@ -93,7 +97,9 @@ var ErrInvalidInvitation = errors.New("invalid invitation")
 // InvitationError records why an invitation was not accepted.
 type InvitationError struct {
 	// Reason is one of: malformed, unknown, expired, used_up, revoked,
-	// wrong_application.
+	// wrong_application; not_registration (an enrollment invitation used
+	// to register); for enrollment: not_enrollment, wrong_user, disabled,
+	// service_account.
 	Reason string
 	// InvitationID is set when the token designates an invitation.
 	InvitationID string
@@ -140,7 +146,7 @@ func (r *Realm) CreateInvitation(ctx context.Context, req InvitationRequest) (In
 	return inv, token, err
 }
 
-const invitationColumns = `id, name, application, created_by_app, created_at, expires_at, max_uses, uses, revoked_at, revoke_reason`
+const invitationColumns = `id, name, application, created_by_app, created_at, expires_at, max_uses, uses, revoked_at, revoke_reason, user_id`
 
 func (r *Realm) scanInvitation(row scanner) (Invitation, error) {
 	var (
@@ -149,8 +155,9 @@ func (r *Realm) scanInvitation(row scanner) (Invitation, error) {
 		created, exp       int64
 		revoked            sql.NullInt64
 		maxUses, usesSoFar int
+		enrollFor          sql.NullString
 	)
-	err := row.Scan(&inv.ID, &inv.Name, &app, &creator, &created, &exp, &maxUses, &usesSoFar, &revoked, &why)
+	err := row.Scan(&inv.ID, &inv.Name, &app, &creator, &created, &exp, &maxUses, &usesSoFar, &revoked, &why, &enrollFor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Invitation{}, ErrInvitationNotFound
 	}
@@ -162,6 +169,7 @@ func (r *Realm) scanInvitation(row scanner) (Invitation, error) {
 	inv.CreatedAt, inv.ExpiresAt = fromMillis(created), fromMillis(exp)
 	inv.MaxUses, inv.Uses = maxUses, usesSoFar
 	inv.RevokedAt, inv.RevokeReason = nullTime(revoked), why.String
+	inv.EnrollmentFor = enrollFor.String
 	switch {
 	case inv.RevokedAt != nil:
 		inv.State = InvitationRevoked
@@ -274,6 +282,8 @@ func invitationProblem(inv Invitation, app string) string {
 	switch {
 	case inv.State != InvitationActive:
 		return inv.State
+	case inv.EnrollmentFor != "":
+		return "not_registration"
 	case inv.Application != "" && inv.Application != app:
 		return "wrong_application"
 	}
@@ -305,53 +315,103 @@ func (r *Realm) invitationByToken(ctx context.Context, q interface {
 // (matching ErrInvalidInvitation), ErrUsernameTaken, *UsernameError,
 // *password.PolicyError, or infrastructure failures.
 func (r *Realm) Register(ctx context.Context, reg Registration) (User, Invitation, error) {
-	inv, err := r.invitationByToken(ctx, r.store.db, reg.Invitation)
+	pr, _, err := r.PrepareRegistration(ctx, reg, true)
 	if err != nil {
 		return User{}, Invitation{}, err
 	}
-	if why := invitationProblem(inv, reg.Application); why != "" {
-		return User{}, Invitation{}, &InvitationError{Reason: why, InvitationID: inv.ID}
-	}
-	key, err := r.usernames.Check(reg.Username)
-	if err != nil {
-		return User{}, Invitation{}, err
-	}
-	n, err := r.passwords.Check(reg.Password, reg.Username)
-	if err != nil {
-		return User{}, Invitation{}, err
-	}
-	// Cheap check before the expensive hash; the transaction below is what
-	// guarantees uniqueness.
-	switch _, err := r.store.byKey(ctx, key); {
-	case err == nil:
-		return User{}, Invitation{}, ErrUsernameTaken
-	case !errors.Is(err, ErrNotFound):
-		return User{}, Invitation{}, err
-	}
-	hash, err := r.hasher.Hash(ctx, n)
-	if err != nil {
-		return User{}, Invitation{}, err
-	}
-
-	now := r.now()
-	rec := &record{User: User{
-		Username: reg.Username, Kind: KindPerson, Status: StatusActive,
-		CreatedAt: now, UpdatedAt: now, HasPassword: true, PasswordChangedAt: &now,
-	}, passwordHash: hash, mfaEnrollBy: r.enrollmentDeadline(now)}
-
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return User{}, Invitation{}, err
 	}
 	defer tx.Rollback()
-	// Checked again under the write lock: another registration may have
-	// used the last place, or an administrator revoked the invitation.
-	inv, err = r.invitationByToken(ctx, tx, reg.Invitation)
+	rec, inv, err := r.registerTx(ctx, tx, pr)
 	if err != nil {
 		return User{}, Invitation{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return User{}, Invitation{}, err
+	}
+	r.log.Info("user registered", "user_id", rec.ID, "invitation_id", inv.ID, "application", reg.Application)
+	return rec.User, inv, nil
+}
+
+// PreparedRegistration is a registration that passed every check but has
+// not created its account yet: in realms that use TOTP, the account is
+// created only when the user confirms an authenticator (ADR 0020). It holds
+// no plaintext password.
+type PreparedRegistration struct {
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash,omitempty"`
+	InvitationID string `json:"invitation_id"`
+	Application  string `json:"application"`
+}
+
+// PrepareRegistration runs the checks of Register without creating the
+// account. withPassword says whether the realm's accounts have passwords;
+// without, reg.Password must be empty.
+func (r *Realm) PrepareRegistration(ctx context.Context, reg Registration, withPassword bool) (PreparedRegistration, Invitation, error) {
+	inv, err := r.invitationByToken(ctx, r.store.db, reg.Invitation)
+	if err != nil {
+		return PreparedRegistration{}, Invitation{}, err
+	}
 	if why := invitationProblem(inv, reg.Application); why != "" {
-		return User{}, Invitation{}, &InvitationError{Reason: why, InvitationID: inv.ID}
+		return PreparedRegistration{}, Invitation{}, &InvitationError{Reason: why, InvitationID: inv.ID}
+	}
+	key, err := r.usernames.Check(reg.Username)
+	if err != nil {
+		return PreparedRegistration{}, Invitation{}, err
+	}
+	var n string
+	if withPassword {
+		if n, err = r.passwords.Check(reg.Password, reg.Username); err != nil {
+			return PreparedRegistration{}, Invitation{}, err
+		}
+	}
+	// Cheap check before the expensive hash; the transaction that creates
+	// the account is what guarantees uniqueness.
+	switch _, err := r.store.byKey(ctx, key); {
+	case err == nil:
+		return PreparedRegistration{}, Invitation{}, ErrUsernameTaken
+	case !errors.Is(err, ErrNotFound):
+		return PreparedRegistration{}, Invitation{}, err
+	}
+	pr := PreparedRegistration{Username: reg.Username, InvitationID: inv.ID, Application: reg.Application}
+	if withPassword {
+		if pr.PasswordHash, err = r.hasher.Hash(ctx, n); err != nil {
+			return PreparedRegistration{}, Invitation{}, err
+		}
+	}
+	return pr, inv, nil
+}
+
+// registerTx creates the account of a prepared registration and consumes
+// its invitation, re-checking the invitation under the write lock: another
+// registration may have used the last place, or an administrator revoked
+// it.
+func (r *Realm) registerTx(ctx context.Context, tx *sql.Tx, pr PreparedRegistration) (*record, Invitation, error) {
+	key, err := r.usernames.Check(pr.Username)
+	if err != nil {
+		return nil, Invitation{}, err
+	}
+	inv, err := r.scanInvitation(tx.QueryRowContext(ctx,
+		"SELECT "+invitationColumns+" FROM invitations WHERE id = ?", pr.InvitationID))
+	if errors.Is(err, ErrInvitationNotFound) {
+		return nil, Invitation{}, &InvitationError{Reason: "unknown"}
+	}
+	if err != nil {
+		return nil, Invitation{}, err
+	}
+	if why := invitationProblem(inv, pr.Application); why != "" {
+		return nil, Invitation{}, &InvitationError{Reason: why, InvitationID: inv.ID}
+	}
+
+	now := r.now()
+	rec := &record{User: User{
+		Username: pr.Username, Kind: KindPerson, Status: StatusActive,
+		CreatedAt: now, UpdatedAt: now,
+	}, passwordHash: pr.PasswordHash, mfaEnrollBy: r.enrollmentDeadline(now)}
+	if pr.PasswordHash != "" {
+		rec.HasPassword, rec.PasswordChangedAt = true, &now
 	}
 	for range 3 {
 		rec.ID = r.newID()
@@ -362,23 +422,24 @@ func (r *Realm) Register(ctx context.Context, reg Registration) (User, Invitatio
 		r.log.Error("generated user ID collided with an existing or deleted account; retrying")
 	}
 	if err != nil {
-		return User{}, Invitation{}, err
+		return nil, Invitation{}, err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE invitations SET uses = uses + 1 WHERE id = ?", inv.ID); err != nil {
-		return User{}, Invitation{}, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		"INSERT INTO invitation_uses (invitation_id, user_id, used_at) VALUES (?, ?, ?)",
-		inv.ID, rec.ID, toMillis(now)); err != nil {
-		return User{}, Invitation{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return User{}, Invitation{}, err
+	if err := useInvitationTx(ctx, tx, inv.ID, rec.ID, now); err != nil {
+		return nil, Invitation{}, err
 	}
 	inv.Uses++
 	if inv.Uses >= inv.MaxUses {
 		inv.State = InvitationUsedUp
 	}
-	r.log.Info("user registered", "user_id", rec.ID, "invitation_id", inv.ID, "application", reg.Application)
-	return rec.User, inv, nil
+	return rec, inv, nil
+}
+
+func useInvitationTx(ctx context.Context, tx *sql.Tx, invID, userID string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE invitations SET uses = uses + 1 WHERE id = ?", invID); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx,
+		"INSERT INTO invitation_uses (invitation_id, user_id, used_at) VALUES (?, ?, ?)",
+		invID, userID, toMillis(now))
+	return err
 }

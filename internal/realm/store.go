@@ -347,6 +347,10 @@ func (s *Store) remove(ctx context.Context, id string, now time.Time) error {
 	if _, err := tx.ExecContext(ctx, "INSERT INTO deleted_users (id, deleted_at) VALUES (?, ?)", id, toMillis(now)); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE invitations SET revoked_at = ?, revoke_reason = 'user_deleted'
+		WHERE user_id = ? AND revoked_at IS NULL`, toMillis(now), id); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM mfa_failures WHERE subject = ?", userSubject(id)); err != nil {
 		return err
 	}

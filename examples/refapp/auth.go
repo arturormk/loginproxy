@@ -21,6 +21,17 @@ const (
 	headerEndedSession = "X-Auth-Ended-Session-Id"
 	headerEndedUser    = "X-Auth-Ended-User-Id"
 	headerInvitationID = "X-Auth-Invitation-Id"
+	headerPending      = "X-Auth-Pending"
+	headerRecovery     = "X-Auth-Recovery-Codes"
+	headerMethods      = "X-Auth-Methods"
+)
+
+// Realm authentication modes (ADR 0020), set with -auth so the forms match
+// the realm.
+const (
+	authPassword     = "password"
+	authPasswordTOTP = "password+totp"
+	authTOTP         = "totp"
 )
 
 var authTmpl = template.Must(template.New("auth").Parse(`<!DOCTYPE html>
@@ -36,14 +47,75 @@ label{display:block;margin:.6rem 0}input[type=text],input[type=password]{width:1
 <form method="post" action="/login">
 <input type="hidden" name="next" value="{{.Next}}">
 <label>Username <input type="text" name="username" autocomplete="username" required></label>
-<label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+{{if .CodeOnly}}<label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required></label>
+{{else}}<label>Password <input type="password" name="password" autocomplete="current-password" required></label>{{end}}
 <label><input type="checkbox" name="remember" value="on"> Keep me signed in</label>
 <button>Sign in</button>
 </form>
+{{if .CodeOnly}}<details><summary>Lost your authenticator?</summary>
+<form method="post" action="/login">
+<input type="hidden" name="next" value="{{.Next}}">
+<label>Username <input type="text" name="username" autocomplete="username" required></label>
+<label>Recovery code <input type="text" name="recovery_code" autocomplete="off" required></label>
+<button>Use recovery code</button>
+</form></details>{{end}}
+{{else if eq .Form "code"}}
+<form method="post" action="/login">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code">
+<label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" autofocus required></label>
+<button>Continue</button>
+</form>
+<details><summary>Lost your authenticator?</summary>
+<form method="post" action="/login">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="code">
+<label>Recovery code <input type="text" name="recovery_code" autocomplete="off" required></label>
+<button>Use recovery code</button>
+</form></details>
+{{else if eq .Form "enroll"}}
+<p>Scan this code with an authenticator app such as Microsoft Authenticator or
+Synology Secure SignIn, then enter the code it shows.</p>
+<p><img src="/mfa/setup" alt="QR code" width="220" height="220"></p>
+<p><a id="otpauth" href="#" hidden>Open in your authenticator app</a>
+· <a href="/mfa/setup?format=text" target="_blank" rel="noopener">Can't scan? Show the key</a></p>
+<form method="post" action="{{.Action}}">
+<input type="hidden" name="next" value="{{.Next}}"><input type="hidden" name="step" value="enroll">
+<label>Code from the app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" autofocus required></label>
+<button>Confirm</button>
+</form>
+<script>
+// On a phone, the otpauth: link opens the authenticator app directly.
+fetch("/mfa/setup?format=uri").then(r => r.ok ? r.text() : "").then(u => {
+  if (u.startsWith("otpauth://")) { const a = document.getElementById("otpauth"); a.href = u.trim(); a.hidden = false; }
+});
+</script>
+{{else if eq .Form "recovery"}}
+<p>Save these recovery codes somewhere safe, such as a password manager. Each
+works once, if you lose your authenticator. They are shown only now.</p>
+<pre id="codes">Loading…</pre>
+<p><a href="{{.Next}}">I have saved them — continue</a></p>
+<script>
+fetch("/mfa/setup?format=recovery-codes").then(r => r.ok ? r.text() : "The codes are no longer available.")
+  .then(t => { document.getElementById("codes").textContent = t; });
+</script>
+{{else if eq .Form "invitation"}}
+<p>Enter your username and the enrollment code your administrator gave you.</p>
+<form method="post" action="/login">
+<input type="hidden" name="next" value="/">
+<label>Username <input type="text" name="username" autocomplete="username" required></label>
+<label>Enrollment code <input type="text" name="invitation" id="invitation" autocomplete="off" required></label>
+<button>Continue</button>
+</form>
+<script>
+if (location.hash.length > 1) {
+  document.getElementById("invitation").value = decodeURIComponent(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname);
+}
+</script>
 {{else if eq .Form "password"}}
 <form method="post" action="/password">
 <label>Current password <input type="password" name="current_password" autocomplete="current-password" required></label>
 <label>New password <input type="password" name="new_password" autocomplete="new-password" required></label>
+{{if .MFA}}<label>Code from your authenticator app <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required></label>{{end}}
 <button>Change password</button>
 </form>
 <form method="post" action="/logout-all"><button>Sign out everywhere</button></form>
@@ -51,7 +123,7 @@ label{display:block;margin:.6rem 0}input[type=text],input[type=password]{width:1
 <form method="post" action="/register">
 <label>Invitation code <input type="text" name="invitation" id="invitation" autocomplete="off" required></label>
 <label>Username <input type="text" name="username" autocomplete="username" required></label>
-<label>Password <input type="password" name="password" autocomplete="new-password" required></label>
+{{if not .CodeOnly}}<label>Password <input type="password" name="password" autocomplete="new-password" required></label>{{end}}
 <label>Display name <input type="text" name="display_name"></label>
 <button>Create account</button>
 </form>
@@ -70,10 +142,15 @@ if (location.hash.length > 1) {
 
 type authPage struct {
 	App, Title, Form, Next, Error, Message string
+	// Action is where the enrollment form posts: the endpoint that
+	// started the flow.
+	Action        string
+	MFA, CodeOnly bool
 }
 
 func (a *app) render(w http.ResponseWriter, status int, p authPage) {
 	p.App = a.name
+	p.MFA, p.CodeOnly = a.auth != authPassword, a.auth == authTOTP
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_ = authTmpl.Execute(w, p)
@@ -110,6 +187,14 @@ func operation(w http.ResponseWriter, r *http.Request, op string) (result string
 	return r.Header.Get(headerResult), true
 }
 
+var loginMessages = map[string]string{
+	"invalid_credentials": "Incorrect username or password.",
+	"invalid_code":        "That code is not valid. Check the time on your phone and try the newest code.",
+	"pending_expired":     "Your sign-in took too long. Please start again.",
+	"enrollment_closed":   "Your account must have an authenticator, and the time to add one has passed. Please contact an administrator.",
+	"invalid_invitation":  "This enrollment code is not valid. It may have expired or already been used.",
+}
+
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -120,16 +205,62 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		next := localPath(r.PostFormValue("next"))
+		if a.mfaStep(w, r, result, "/login", next) {
+			return
+		}
 		if result == "success" {
 			http.Redirect(w, r, next, http.StatusSeeOther)
 			return
 		}
-		a.render(w, http.StatusUnauthorized, authPage{Title: "Sign in", Form: "login", Next: next,
-			Error: "Incorrect username or password."})
+		reason := r.Header.Get(headerResultReason)
+		msg := loginMessages[reason]
+		if msg == "" || reason == "invalid_credentials" && a.auth == authTOTP {
+			msg = "Incorrect username or code."
+		}
+		// A wrong code is answered on the page that asked for it.
+		form, title := "login", "Sign in"
+		if reason == "invalid_code" {
+			switch r.PostFormValue("step") {
+			case "enroll":
+				form, title = "enroll", "Set up your authenticator"
+			case "code":
+				form, title = "code", "Enter your code"
+			}
+		}
+		a.render(w, http.StatusUnauthorized, authPage{Title: title, Form: form, Next: next, Action: "/login", Error: msg})
 	default:
 		w.Header().Set("Allow", "GET, HEAD, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// mfaStep renders the pages of multi-factor authentication (ADR 0020): the
+// code or enrollment page while the login is pending, and the recovery
+// codes after an enrollment. It reports whether it answered.
+func (a *app) mfaStep(w http.ResponseWriter, r *http.Request, result, action, next string) bool {
+	switch {
+	case result == "pending" && r.Header.Get(headerPending) == "totp":
+		a.render(w, http.StatusOK, authPage{Title: "Enter your code", Form: "code", Next: next})
+		return true
+	case result == "pending" && r.Header.Get(headerPending) == "totp_enrollment":
+		a.render(w, http.StatusOK, authPage{Title: "Set up your authenticator", Form: "enroll", Next: next, Action: action})
+		return true
+	case result == "pending":
+		// A stage this application does not know: never treat it as
+		// signed in.
+		a.render(w, http.StatusUnauthorized, authPage{Title: "Sign in", Form: "login", Next: next,
+			Error: "This sign-in step is not supported by this application."})
+		return true
+	case result == "success" && r.Header.Get(headerRecovery) == "available":
+		a.render(w, http.StatusOK, authPage{Title: "Your recovery codes", Form: "recovery", Next: next})
+		return true
+	}
+	return false
+}
+
+// enroll is the page for enrollment invitations: /enroll#lpi1_...
+func (a *app) enroll(w http.ResponseWriter, r *http.Request) {
+	a.render(w, http.StatusOK, authPage{Title: "Set up your authenticator", Form: "invitation"})
 }
 
 func (a *app) logout(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +321,8 @@ func (a *app) password(w http.ResponseWriter, r *http.Request) {
 			msg = "The new password does not meet the password policy."
 		}
 		a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Account", Form: "password", Error: msg})
+	case "invalid_code":
+		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The code from your authenticator app is not valid."})
 	default:
 		a.render(w, http.StatusForbidden, authPage{Title: "Account", Form: "password", Error: "The current password is incorrect."})
 	}
@@ -216,14 +349,24 @@ func (a *app) register(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if result == "success" {
+	if result == "success" || result == "pending" {
+		// In realms that use TOTP the first step ends pending, and the
+		// account is created when the authenticator is confirmed, in a
+		// request without the profile fields. This example then onboards
+		// the user on first sight, with a default display name; an
+		// application could carry the fields in the enrollment form.
+		if result == "success" {
+			uid := r.Header.Get(headerUserID)
+			a.profiles.ensure(uid, r.PostFormValue("display_name"))
+			log.Printf("user %s registered with invitation %s", uid, r.Header.Get(headerInvitationID))
+		}
+		if a.mfaStep(w, r, result, "/register", "/profile") {
+			return
+		}
 		// LoginProxy has created the account and signed the user in. The
-		// application now creates its own profile from the fields that
-		// remain in the body. Creation is idempotent: if it fails here,
-		// the next request onboards the user instead (BLUEPRINT §21).
-		uid := r.Header.Get(headerUserID)
-		a.profiles.ensure(uid, r.PostFormValue("display_name"))
-		log.Printf("user %s registered with invitation %s", uid, r.Header.Get(headerInvitationID))
+		// application has created its own profile from the fields that
+		// remain in the body. Creation is idempotent: if it fails, the next
+		// request onboards the user instead (BLUEPRINT §21).
 		http.Redirect(w, r, "/profile", http.StatusSeeOther)
 		return
 	}
@@ -233,7 +376,15 @@ func (a *app) register(w http.ResponseWriter, r *http.Request) {
 		msg = policyMessages[r.Header.Get(headerResultDetail)]
 	}
 	if msg == "" {
+		msg = loginMessages[reason]
+	}
+	if msg == "" {
 		msg = "The account could not be created."
+	}
+	if reason == "invalid_code" {
+		a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Set up your authenticator", Form: "enroll",
+			Next: "/profile", Action: "/register", Error: msg})
+		return
 	}
 	a.render(w, http.StatusUnprocessableEntity, authPage{Title: "Create an account", Form: "register", Error: msg})
 }

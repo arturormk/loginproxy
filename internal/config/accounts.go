@@ -127,11 +127,6 @@ func (r *Realm) UsesTOTP() bool {
 	return r.Authentication == AuthPasswordTOTP || r.Authentication == AuthTOTP
 }
 
-// codeOnlyEnforced is set once the proxy supports code-only logins and the
-// enrollment invitations they depend on. Until then "totp" is refused, so
-// that no realm can appear protected by a factor that is not checked.
-var codeOnlyEnforced = false
-
 // MaxIssuerLength bounds totp.issuer, which apps show in a narrow list.
 const MaxIssuerLength = 64
 
@@ -381,9 +376,6 @@ func (r *Realm) validateAuthentication(name, where string, p *problems) {
 	case AuthPassword:
 	case AuthPasswordTOTP:
 	case AuthTOTP:
-		if !codeOnlyEnforced {
-			p.add("%s.authentication: %q is not supported yet; use password or password+totp", where, r.Authentication)
-		}
 	default:
 		p.add("%s.authentication: must be password, password+totp or totp", where)
 	}

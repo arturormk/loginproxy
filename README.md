@@ -29,6 +29,10 @@ decisions made during implementation.
 > - CSRF protection and rate limiting on authentication endpoints
 > - opaque access tokens for scripts, agents and service accounts
 > - invitation-based registration, with atomic invitation consumption
+> - multi-factor authentication per realm: a password and a code from an
+>   authenticator app such as Microsoft Authenticator, or a code alone;
+>   self-service enrollment by QR code, recovery codes, enrollment
+>   invitations and a persistent lockout
 > - an application API through which applications create and manage
 >   their own invitations, using capabilities and application keys
 > - per-application session variables, forwarded in a header and changed

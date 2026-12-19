@@ -427,7 +427,8 @@ func openRealms(cfg *config.Config, logger *slog.Logger) (*realm.Manager, error)
 		}
 		var mfa *realm.MFAOptions
 		if rc.UsesTOTP() {
-			mfa = &realm.MFAOptions{Key: mfaKey, Issuer: rc.TOTP.Issuer, EnrollmentWindow: rc.TOTP.EnrollmentWindow.D()}
+			mfa = &realm.MFAOptions{Key: mfaKey, Issuer: rc.TOTP.Issuer, EnrollmentWindow: rc.TOTP.EnrollmentWindow.D(),
+				CodeOnly: rc.Authentication == config.AuthTOTP}
 		}
 		realms = append(realms, realm.New(name, st, realm.Options{
 			Usernames: realm.UsernamePolicy{MinLength: rc.Username.MinLength, MaxLength: rc.Username.MaxLength},
