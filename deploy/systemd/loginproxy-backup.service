@@ -1,0 +1,13 @@
+# Daily verified backup of every LoginProxy database (docs/OPERATIONS.md).
+# Install with loginproxy-backup.timer; copy the backups off the machine.
+[Unit]
+Description=LoginProxy database backup
+Documentation=file:///usr/share/doc/loginproxy/OPERATIONS.md
+Requires=loginproxy.service
+After=loginproxy.service
+
+[Service]
+Type=oneshot
+User=loginproxy
+Group=loginproxy
+ExecStart=/usr/local/bin/loginproxyctl backup create --keep 14

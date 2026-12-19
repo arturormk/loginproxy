@@ -173,21 +173,11 @@ sudo -u loginproxy loginproxyctl backup verify /var/lib/loginproxy/backups/20261
 `backup create` makes a consistent copy of every database while
 LoginProxy runs, checks each copy's integrity and writes a manifest with
 checksums ([ADR 0017](adr/0017-backups-and-migrations.md)). Run it daily
-from a timer:
+from the timer in `deploy/systemd/` (`quickstart.sh` installs it):
 
-```ini
-# /etc/systemd/system/loginproxy-backup.service
-[Service]
-Type=oneshot
-User=loginproxy
-ExecStart=/usr/local/bin/loginproxyctl backup create --keep 14
-
-# /etc/systemd/system/loginproxy-backup.timer
-[Timer]
-OnCalendar=daily
-Persistent=true
-[Install]
-WantedBy=timers.target
+```sh
+install -m 0644 deploy/systemd/loginproxy-backup.service deploy/systemd/loginproxy-backup.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now loginproxy-backup.timer
 ```
 
 Then copy the newest backup off the machine. Backups hold password hashes
@@ -236,13 +226,16 @@ authenticator app after the password
 ([ADR 0020](adr/0020-multi-factor-authentication-totp.md),
 docs/PROTOCOL.md). To turn it on:
 
-1. Create the key, once, as the service's user:
+1. Create the key, once, and give it to the service's user
+   (`quickstart.sh --mfa-key` does both):
 
    ```sh
-   sudo -u loginproxy loginproxyctl mfa keygen /etc/loginproxy/mfa.key
+   sudo loginproxyctl mfa keygen /etc/loginproxy/mfa.key
+   sudo chown loginproxy:loginproxy /etc/loginproxy/mfa.key
    ```
 
-   The command never overwrites a key. Copy the file somewhere safe,
+   The key is created with mode 0600, and the command never overwrites a
+   key. Copy the file somewhere safe,
    apart from the database backups.
 2. Configure it and the realm:
 

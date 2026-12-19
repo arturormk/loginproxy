@@ -52,23 +52,53 @@ namespace that only LoginProxy shares.
 
 ## Installing
 
+`quickstart.sh`, at the top of the checkout, does what this section and
+the previous one describe. It builds as you, runs the end-to-end check on
+the new binaries, and creates the `loginproxy` user and adds NGINX's user
+to its group. It then installs the files below, plus a daily backup
+timer, and validates the configuration as the service user:
+
+```sh
+./quickstart.sh             # install, start nothing
+./quickstart.sh --start     # ...and enable and (re)start LoginProxy and its backup timer
+./quickstart.sh --mfa-key   # ...and create /etc/loginproxy/mfa.key (ADR 0020)
+./quickstart.sh --dry-run   # print what it would change
+```
+
+Before each step it shows the commands it will run and asks: `y` runs
+the step, `n` skips it, `q` quits. Declining a step that later ones
+depend on (the build, the service user, the installation) stops the
+script. `--yes` answers yes to every step, for unattended runs; without
+it, the script needs a terminal.
+
+It never overwrites an existing configuration, MFA key or NGINX site
+file. Running it again upgrades the binaries and unit files; with
+`--start` it restarts LoginProxy only after the new binaries accept the
+configuration. Application users and NGINX sites remain yours to set up.
+
+By hand:
+
 ```sh
 make build
 install -m 0755 bin/loginproxy bin/loginproxyctl /usr/local/bin/
 install -d -m 0750 -o root -g loginproxy /etc/loginproxy
 install -m 0640 -o root -g loginproxy loginproxy.example.yaml /etc/loginproxy/loginproxy.yaml
-install -m 0644 deploy/systemd/loginproxy.service /etc/systemd/system/
+install -m 0644 deploy/systemd/loginproxy*.service deploy/systemd/loginproxy-backup.timer /etc/systemd/system/
 install -m 0644 deploy/nginx/loginproxy-common.conf /etc/nginx/snippets/
-install -m 0644 deploy/nginx/loginproxy.conf /etc/nginx/conf.d/
+install -m 0644 deploy/nginx/loginproxy.conf /etc/loginproxy/nginx-example.conf   # adapt into your site
 install -m 0644 deploy/logrotate/loginproxy /etc/logrotate.d/   # with audit.file
 ```
+
+`deploy/nginx/loginproxy.conf` is an example, with placeholder hosts and
+no certificates: copied into `conf.d/` as it is, it makes `nginx -t` fail.
+Adapt it into your site configuration.
 
 Edit the configuration, then validate it before starting:
 
 ```sh
 sudo -u loginproxy loginproxy -check -config /etc/loginproxy/loginproxy.yaml
 systemctl daemon-reload
-systemctl enable --now loginproxy
+systemctl enable --now loginproxy loginproxy-backup.timer
 nginx -t && systemctl reload nginx
 ```
 
