@@ -51,10 +51,10 @@ commands:
   user delete  --realm R (NAME | --id ID) [--yes]
   user mfa status --realm R (NAME | --id ID)
                                            show the account's authenticator,
-                                           recovery codes and lockout
+                                           passkeys, recovery codes and lockout
   user mfa reset  --realm R (NAME | --id ID) [--invitation] [--expires 7d]
-                                           delete the authenticator and recovery
-                                           codes and end the sessions; the user
+                                           delete the authenticator, passkeys and
+                                           recovery codes, end the sessions; the user
                                            enrolls again; --invitation (implied in
                                            totp realms) prints an enrollment
                                            invitation on stdout, once
@@ -66,6 +66,10 @@ commands:
                                            with a deadline if --within is given
   user mfa unlock --realm R (NAME | --id ID)
                                            clear the failed-code lockout
+  user passkey list   --realm R (NAME | --id ID)
+  user passkey remove --realm R (NAME | --id ID) PASSKEY_ID
+                                           remove a passkey and end the
+                                           account's sessions
   session list [--realm R [NAME | --id ID]] [--all]
                                            list active sessions (--all: also
                                            ended ones not yet purged)
@@ -343,6 +347,9 @@ func realmList(ctx context.Context, args []string, e *env) error {
 func userCmd(ctx context.Context, sub string, args []string, e *env) error {
 	if sub == "mfa" {
 		return userMFACmd(ctx, args, e)
+	}
+	if sub == "passkey" {
+		return userPasskeyCmd(ctx, args, e)
 	}
 	o, err := parse("user "+sub, args, e, func(o *opts) {
 		o.fs.StringVar(&o.realm, "realm", "", "")

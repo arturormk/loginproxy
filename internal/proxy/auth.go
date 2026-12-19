@@ -306,6 +306,8 @@ func (p *Proxy) operation(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		return p.register(w, r, a, fi, sess)
 	case config.OpMFASetup:
 		return p.mfaSetup(w, r, a, fi, sess)
+	case config.OpPasskey:
+		return p.passkeyEndpoint(w, r, a, fi, sess)
 	}
 	httpError(w, http.StatusInternalServerError)
 	return false

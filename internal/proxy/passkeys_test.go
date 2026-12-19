@@ -31,6 +31,7 @@ applications:
       password: "POST /password"
       register: "POST /register"
       mfa_setup: "GET /mfa/setup"
+      passkey: "POST /.auth/passkey"
 routes:
   app: {application: app, upstream: %[2]q}
 `

@@ -46,6 +46,7 @@ func newHarness(t *testing.T) *harness {
 		Passwords: password.Policy{MinLength: 8, MaxLength: 64},
 		Hasher:    hasher,
 		MFA:       &realm.MFAOptions{Key: key, Issuer: "Example"},
+		Passkeys:  realm.PasskeyOptions{Enabled: true},
 	})
 	mgr := realm.NewManager(rl)
 	t.Cleanup(func() { mgr.Close() })

@@ -127,6 +127,7 @@ func NewServer(realms *realm.Manager, sessions *session.Manager, logger *slog.Lo
 	s.mux.HandleFunc("GET /v1/backups", s.withBackups(s.listBackups))
 	s.registerMFA()
 	s.registerKeys()
+	s.registerPasskeys()
 	return s
 }
 
@@ -419,6 +420,8 @@ func classify(err error) (code, reason, message string, status int) {
 		return "service_account", "", "service accounts have no password or second factor", http.StatusUnprocessableEntity
 	case errors.Is(err, realm.ErrKeyNotFound):
 		return "key_not_found", "", "no such SSH key", http.StatusNotFound
+	case errors.Is(err, realm.ErrPasskeyNotFound):
+		return "passkey_not_found", "", "no such passkey", http.StatusNotFound
 	case errors.Is(err, realm.ErrKeyTaken):
 		return "key_taken", "", "the key is already registered in this realm", http.StatusConflict
 	case errors.Is(err, realm.ErrPersonKey):

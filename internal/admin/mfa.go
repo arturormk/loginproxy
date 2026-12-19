@@ -34,6 +34,8 @@ type MFAStatus struct {
 	// Authentication is the realm's: password+totp or totp.
 	Authentication string `json:"authentication"`
 	realm.MFAState
+	// PasskeyList is the account's passkeys (ADR 0022).
+	PasskeyList []realm.Passkey `json:"passkeys"`
 }
 
 // MFAResetRequest is the body of POST .../mfa/reset.
@@ -109,7 +111,11 @@ func (s *Server) statusOf(ctx context.Context, rl *realm.Realm, id string) (MFAS
 	if rl.CodeOnly() {
 		auth = config.AuthTOTP
 	}
-	return MFAStatus{Realm: rl.Name(), UserID: id, Authentication: auth, MFAState: st}, err
+	list := []realm.Passkey{}
+	if err == nil {
+		list, err = rl.Passkeys(ctx, id)
+	}
+	return MFAStatus{Realm: rl.Name(), UserID: id, Authentication: auth, MFAState: st, PasskeyList: list}, err
 }
 
 func (s *Server) respondStatus(w http.ResponseWriter, r *http.Request, rl *realm.Realm, id string) {

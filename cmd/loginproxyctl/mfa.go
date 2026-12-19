@@ -198,7 +198,11 @@ func printMFAStatus(w io.Writer, u admin.User, st admin.MFAStatus) error {
 	fmt.Fprintf(tw, "id:\t%s\n", u.ID)
 	fmt.Fprintf(tw, "realm:\t%s (%s)\n", st.Realm, st.Authentication)
 	if st.Enrolled {
-		fmt.Fprintf(tw, "authenticator:\tenrolled %s\n", fmtTime(st.EnrolledAt))
+		if st.TOTP {
+			fmt.Fprintf(tw, "authenticator:\tenrolled %s\n", fmtTime(st.EnrolledAt))
+		} else {
+			fmt.Fprintf(tw, "authenticator:\tnone\n")
+		}
 		fmt.Fprintf(tw, "recovery codes:\t%d left\n", st.RecoveryCodesLeft)
 	} else {
 		how := "at the next login with the password"
@@ -218,5 +222,9 @@ func printMFAStatus(w io.Writer, u admin.User, st admin.MFAStatus) error {
 		lock = "until " + fmtTime(st.LockedUntil)
 	}
 	fmt.Fprintf(tw, "failed codes:\t%d (lockout: %s)\n", st.Failures, lock)
+	fmt.Fprintf(tw, "passkeys:\t%d\n", len(st.PasskeyList))
+	for _, p := range st.PasskeyList {
+		fmt.Fprintf(tw, "  %s\t%s, %s, last used %s\n", p.ID, p.Name, p.RPID, optTime(p.LastUsedAt, "never"))
+	}
 	return tw.Flush()
 }

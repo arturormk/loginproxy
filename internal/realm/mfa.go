@@ -56,7 +56,7 @@ type MFAState struct {
 	// Enrolled means the account has a factor: a TOTP secret or a passkey.
 	Enrolled          bool       `json:"enrolled"`
 	TOTP              bool       `json:"totp"`
-	Passkeys          int        `json:"passkeys"`
+	Passkeys          int        `json:"passkey_count"`
 	EnrolledAt        *time.Time `json:"enrolled_at,omitempty"` // of the TOTP secret
 	RecoveryCodesLeft int        `json:"recovery_codes_left"`
 	// EnrollBy is when enrollment closes for an account without a factor;

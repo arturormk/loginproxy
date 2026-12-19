@@ -188,6 +188,7 @@ const (
 	ReasonMFAReset       = "mfa_reset"
 	ReasonMFAReplaced    = "mfa_replaced"
 	ReasonKeyRemoved     = "key_removed"
+	ReasonPasskeyRemoved = "passkey_removed"
 )
 
 // ErrNoSession means the token or ID does not designate a live session:

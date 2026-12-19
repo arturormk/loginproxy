@@ -76,6 +76,7 @@ func startWith(t *testing.T, mfa map[string]*realm.MFAOptions) *fixture {
 			Hasher:    hasher,
 			Logger:    logger,
 			MFA:       mfa[name],
+			Passkeys:  realm.PasskeyOptions{Enabled: true, Passwordless: true},
 		}))
 	}
 	mgr := realm.NewManager(realms...)
