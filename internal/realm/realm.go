@@ -89,6 +89,8 @@ type Options struct {
 	// MFA configures multi-factor authentication; nil when the realm uses
 	// passwords alone.
 	MFA *MFAOptions
+	// Passkeys is the realm's passkey policy (ADR 0022).
+	Passkeys PasskeyOptions
 }
 
 // MFAOptions configure a realm's TOTP factor (ADR 0020).
@@ -113,6 +115,7 @@ type Realm struct {
 	hasher    *password.Hasher
 	log       *slog.Logger
 	mfa       *MFAOptions
+	passkeys  PasskeyOptions
 	dummyTOTP []byte
 
 	now   func() time.Time
@@ -132,6 +135,7 @@ func New(name string, store *Store, o Options) *Realm {
 		hasher:    o.Hasher,
 		log:       o.Logger.With("realm", name),
 		mfa:       o.MFA,
+		passkeys:  o.Passkeys,
 		dummyTOTP: totp.NewSecret(),
 		now:       func() time.Time { return time.Now().UTC() },
 		newID:     ids.NewUUID,

@@ -584,3 +584,77 @@ applications: {a: {session_scope: s}}`, "key_token_lifetime"},
 		})
 	}
 }
+
+func TestPasskeyConfig(t *testing.T) {
+	base := `
+server: {listen: "127.0.0.1:9000", trusted_ingress: ["127.0.0.1"]}
+mfa: {key_file: /etc/lp/mfa.key}
+sessions: {database: /var/lib/lp/sessions.sqlite}
+routes: {a: {application: a, upstream: "http://127.0.0.1:1"}}
+`
+	good := base + `realms: {internal: {database: /x/i.sqlite, authentication: password+totp, totp: {issuer: Example}, passkeys: {enabled: true}}}
+session_scopes: {s: {realm: internal, passkeys: {rp_id: example.org, origins: ["https://app.example.org"]}}}
+applications: {a: {session_scope: s, endpoints: {login: "POST /login", passkey: "POST /.auth/passkey"}}}`
+	cfg, err := Parse([]byte(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := cfg.SessionScopes["s"].Passkeys
+	if pk.RPName != "Example" || len(pk.Origins) != 1 {
+		t.Errorf("passkeys %+v", pk)
+	}
+	a := cfg.Applications["a"]
+	if a.Endpoint["POST /.auth/passkey"] != OpPasskey || a.Endpoint["GET /.auth/passkey"] != OpPasskey {
+		t.Errorf("endpoints %v", a.Endpoint)
+	}
+	// Default origin; localhost over http for development.
+	cfg, err = Parse([]byte(base + `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: localhost, origins: ["http://localhost:8080"]}}, t: {realm: r, passkeys: {rp_id: example.org}}}
+applications: {a: {session_scope: s}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := cfg.SessionScopes["t"].Passkeys.Origins; len(o) != 1 || o[0] != "https://example.org" || cfg.SessionScopes["t"].Passkeys.RPName != "r" {
+		t.Errorf("defaults %+v", cfg.SessionScopes["t"].Passkeys)
+	}
+
+	for _, c := range []struct{ name, yaml, want string }{
+		{"password realm without passwordless", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org}}}
+applications: {a: {session_scope: s}}`, "set passwordless: true"},
+		{"passwordless without enabled", `realms: {r: {database: /x/r.sqlite, passkeys: {passwordless: true}}}
+session_scopes: {s: {realm: r}}
+applications: {a: {session_scope: s}}`, "requires enabled: true"},
+		{"missing rp", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r}}
+applications: {a: {session_scope: s}}`, "rp_id: required"},
+		{"rp without passkeys", `realms: {r: {database: /x/r.sqlite}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org}}}
+applications: {a: {session_scope: s}}`, "does not enable passkeys"},
+		{"origin outside rp", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org, origins: ["https://example.com"]}}}
+applications: {a: {session_scope: s}}`, "not example.org or a subdomain"},
+		{"lookalike suffix", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org, origins: ["https://evilexample.org"]}}}
+applications: {a: {session_scope: s}}`, "not example.org or a subdomain"},
+		{"plain http", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org, origins: ["http://app.example.org"]}}}
+applications: {a: {session_scope: s}}`, "must use https"},
+		{"origin with path", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: example.org, origins: ["https://example.org/app"]}}}
+applications: {a: {session_scope: s}}`, "must be an origin"},
+		{"bad rp id", `realms: {r: {database: /x/r.sqlite, passkeys: {enabled: true, passwordless: true}}}
+session_scopes: {s: {realm: r, passkeys: {rp_id: "https://example.org"}}}
+applications: {a: {session_scope: s}}`, "lower-case domain"},
+		{"endpoint without passkeys", `realms: {r: {database: /x/r.sqlite}}
+session_scopes: {s: {realm: r}}
+applications: {a: {session_scope: s, endpoints: {passkey: "POST /pk"}}}`, "does not enable passkeys"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Parse([]byte(base + c.yaml))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
+	}
+}

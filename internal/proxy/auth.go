@@ -409,10 +409,21 @@ func (p *Proxy) login(w http.ResponseWriter, r *http.Request, a *app, fi *forwar
 	if p.throttled(w, r, fi, config.OpLogin, func() time.Duration { return p.ipLimit.Blocked(ipKey) }) {
 		return false
 	}
-	body, err := authreq.Parse(r, "username", "password", "remember")
+	fields := []string{"username", "password", "remember"}
+	if a.rp != nil {
+		fields = append(fields, "passkey")
+	}
+	body, err := authreq.Parse(r, fields...)
 	if err != nil {
 		p.badRequest(w, r, fi, config.OpLogin, err)
 		return false
+	}
+	if body.Has("passkey") {
+		if body.Has("username") || body.Has("password") {
+			p.badRequest(w, r, fi, config.OpLogin, &authreq.Error{Status: http.StatusBadRequest, Message: "a passkey is sent alone"})
+			return false
+		}
+		return p.loginPasskey(w, r, a, fi, sess, body)
 	}
 	username, err := body.String("username")
 	if err == nil {
@@ -622,18 +633,27 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 	fields := []string{"current_password", "new_password"}
 	if a.realm.UsesMFA() {
 		// A stolen session alone must not be able to change the password
-		// (ADR 0020).
+		// (ADR 0020): it needs a code, or a passkey (ADR 0022).
 		fields = append(fields, "otp")
+		if a.rp != nil {
+			fields = append(fields, "passkey")
+		}
 	}
 	body, err := authreq.Parse(r, fields...)
-	var cur, next, code string
+	var cur, next, code, passkey string
 	if err == nil {
 		cur, err = body.String("current_password")
 	}
 	if err == nil {
 		next, err = body.String("new_password")
 	}
-	if err == nil && a.realm.UsesMFA() {
+	switch {
+	case err != nil || !a.realm.UsesMFA():
+	case body.Has("otp") && body.Has("passkey"):
+		err = &authreq.Error{Status: http.StatusBadRequest, Message: "send a code or a passkey, not both"}
+	case body.Has("passkey"):
+		passkey, err = body.String("passkey")
+	default:
 		code, err = body.String("otp")
 	}
 	if err != nil {
@@ -674,7 +694,13 @@ func (p *Proxy) changePassword(w http.ResponseWriter, r *http.Request, a *app, f
 	}
 	p.acctLimit.Reset(acctKey)
 	if a.realm.UsesMFA() {
-		if !p.passwordCode(w, r, a, fi, sess, code) {
+		ok := false
+		if passkey != "" {
+			ok = p.passwordPasskey(w, r, a, fi, sess, passkey)
+		} else {
+			ok = p.passwordCode(w, r, a, fi, sess, code)
+		}
+		if !ok {
 			return false
 		}
 		if fi.result != "" {

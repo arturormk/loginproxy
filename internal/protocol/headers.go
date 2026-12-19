@@ -37,12 +37,17 @@ const (
 	// HeaderResult is "success", "failure" or "pending" (ADR 0020).
 	HeaderResult = "X-Auth-Result"
 	// HeaderPending says what a pending login needs next: "totp" (a
-	// code) or "totp_enrollment" (setting up an authenticator).
+	// code), "totp_enrollment" (setting up an authenticator), and in realms
+	// with passkeys "second_factor" (a code or a passkey) or
+	// "factor_enrollment" (an authenticator or a passkey).
 	HeaderPending = "X-Auth-Pending"
+	// HeaderFactors lists the factors a pending result accepts: "totp",
+	// "passkey" or "totp,passkey" (ADR 0022).
+	HeaderFactors = "X-Auth-Factors"
 	// HeaderResultReason explains a failure: invalid_credentials,
 	// unauthenticated, password_policy, invalid_invitation,
 	// username_unavailable, invalid_username, invalid_code,
-	// pending_expired or enrollment_closed.
+	// pending_expired, enrollment_closed or invalid_passkey.
 	HeaderResultReason = "X-Auth-Result-Reason"
 	// HeaderResultDetail refines password_policy and invalid_username
 	// failures with the rule that was violated, e.g. too_short.

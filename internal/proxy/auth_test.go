@@ -182,6 +182,8 @@ func buildAuthEnv(t testing.TB, configTemplate string, mfa *realm.MFAOptions, do
 		Usernames: realm.DefaultUsernamePolicy,
 		Passwords: password.Policy{MinLength: 8, MaxLength: 64},
 		Hasher:    hasher, Logger: logger, MFA: mfa,
+		Passkeys: realm.PasskeyOptions{Enabled: cfg.Realms["internal"].Passkeys.Enabled,
+			Passwordless: cfg.Realms["internal"].Passkeys.Passwordless},
 	})
 	e.sessions, _, err = session.Open(context.Background(), filepath.Join(dir, "sessions.sqlite"),
 		session.PoliciesFromConfig(cfg), logger)

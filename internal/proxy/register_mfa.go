@@ -18,7 +18,7 @@ import (
 // authenticator; the account is created only when its first code is
 // confirmed, so no account ever exists without a factor.
 
-var registerMFAFields = []string{"username", "password", "invitation", "remember", "otp"}
+var registerMFAFields = []string{"username", "password", "invitation", "remember", "otp", "passkey"}
 
 func (p *Proxy) registerMFA(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session) bool {
 	ctx := r.Context()
@@ -37,9 +37,13 @@ func (p *Proxy) registerMFA(w http.ResponseWriter, r *http.Request, a *app, fi *
 	}
 	codeOnly := a.realm.CodeOnly()
 	switch {
-	case body.Has("otp"):
-		if body.Has("username") || body.Has("password") || body.Has("invitation") || body.Has("remember") {
-			return malformed("a registration step sends the account's details, or one code")
+	case body.Has("otp") || body.Has("passkey"):
+		if body.Has("username") || body.Has("password") || body.Has("invitation") || body.Has("remember") ||
+			body.Has("otp") && body.Has("passkey") {
+			return malformed("a registration step sends the account's details, or one code or passkey")
+		}
+		if body.Has("passkey") {
+			return p.registerPasskey(w, r, a, fi, sess, body)
 		}
 		return p.registerCode(w, r, a, fi, sess, body)
 	case codeOnly && body.Has("password"):
@@ -77,7 +81,7 @@ func (p *Proxy) registerMFA(w http.ResponseWriter, r *http.Request, a *app, fi *
 	if codeOnly {
 		methods = []string{}
 	}
-	return p.beginPending(w, r, a, fi, "", config.OpRegister, session.StageTOTPEnrollment, methods, remember,
+	return p.beginPending(w, r, a, fi, "", config.OpRegister, a.enrollmentStage(), methods, remember,
 		&enrollment{Registration: &pr})
 }
 
@@ -93,9 +97,30 @@ func (p *Proxy) registerCode(w http.ResponseWriter, r *http.Request, a *app, fi 
 	body.Remove(registerMFAFields...)
 	replaceBody(r, body)
 
-	pend, ok, err := p.findPending(ctx, a, fi, config.OpRegister)
+	pend, e, ok := p.registrationPending(w, r, a, fi)
+	if !ok {
+		return fi.result != ""
+	}
+	attrs := []any{"pending_id", pend.ID, "stage", pend.Stage, "factor", factorTOTP}
+	if !p.codeOutcome(w, r, a, fi, pend, a.realm.CheckEnrollmentCode(e.Secret, code), attrs, reasonInvalidCode) {
+		return false
+	}
+	if fi.result != "" {
+		return true
+	}
+	return p.finishRegistration(w, r, a, fi, sess, pend, attrs, session.MethodOTP, func() (realm.User, realm.Invitation, []string, error) {
+		return a.realm.RegisterWithTOTP(ctx, *e.Registration, e.Secret, code)
+	})
+}
+
+// registrationPending returns the browser's pending registration and its
+// enrollment. When ok is false the request was answered: a failure result
+// is set, or the response was written.
+func (p *Proxy) registrationPending(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo) (session.Pending, *enrollment, bool) {
+	pend, ok, err := p.findPending(r.Context(), a, fi, config.OpRegister)
 	if err != nil {
-		return p.unavailable(w, r, fi, config.OpRegister, "read pending authentication", err)
+		p.unavailable(w, r, fi, config.OpRegister, "read pending authentication", err)
+		return session.Pending{}, nil, false
 	}
 	if !ok {
 		if len(fi.pendingTokens) > 0 {
@@ -103,21 +128,24 @@ func (p *Proxy) registerCode(w http.ResponseWriter, r *http.Request, a *app, fi 
 		}
 		p.audit(r, fi, "auth.register", audit.Failure, "reason", reasonPendingExpired)
 		fi.result, fi.reason = resultFailure, reasonPendingExpired
-		return true
+		return session.Pending{}, nil, false
 	}
-	attrs := []any{"pending_id", pend.ID, "stage", pend.Stage}
 	e, err := openEnrollment(a.realm, pend)
 	if errors.Is(err, errBadEnrollment) || err == nil && e.Registration == nil {
-		return p.pendingGone(r, a, fi, attrs)
+		p.pendingGone(r, a, fi, []any{"pending_id", pend.ID, "stage", pend.Stage})
+		return session.Pending{}, nil, false
 	} else if err != nil {
-		return p.unavailable(w, r, fi, config.OpRegister, "open enrollment secret", err)
+		p.unavailable(w, r, fi, config.OpRegister, "open enrollment secret", err)
+		return session.Pending{}, nil, false
 	}
-	if !p.codeOutcome(w, r, a, fi, pend, a.realm.CheckEnrollmentCode(e.Secret, code), attrs) {
-		return false
-	}
-	if fi.result != "" {
-		return true
-	}
+	return pend, e, true
+}
+
+// finishRegistration creates the account of a confirmed pending
+// registration, with register, and starts its session.
+func (p *Proxy) finishRegistration(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session,
+	pend session.Pending, attrs []any, method string, register func() (realm.User, realm.Invitation, []string, error)) bool {
+	ctx := r.Context()
 	// Claim the attempt before creating the account, as for logins.
 	if err := p.sessions.ConsumePending(ctx, pend.ID); errors.Is(err, session.ErrNoPending) {
 		return p.pendingGone(r, a, fi, attrs)
@@ -125,12 +153,19 @@ func (p *Proxy) registerCode(w http.ResponseWriter, r *http.Request, a *app, fi 
 		return p.unavailable(w, r, fi, config.OpRegister, "complete pending authentication", err)
 	}
 	fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
-	u, inv, codes, err := a.realm.RegisterWithTOTP(ctx, *e.Registration, e.Secret, code)
-	var ae *realm.AuthError
+	u, inv, codes, err := register()
+	var (
+		ae *realm.AuthError
+		pe *realm.PasskeyError
+	)
 	switch {
 	case errors.As(err, &ae):
 		// The code expired in the instant between the check and here.
 		return p.pendingGone(r, a, fi, attrs)
+	case errors.Is(err, realm.ErrPasskeyTaken), errors.As(err, &pe):
+		p.audit(r, fi, "auth.register", audit.Failure, append(attrs, "reason", reasonInvalidPasskey, "detail", passkeyErrorDetail(err))...)
+		fi.result, fi.reason = resultFailure, reasonInvalidPasskey
+		return true
 	case err != nil:
 		// The invitation was used up or revoked, or the username taken,
 		// since the first step.
@@ -140,7 +175,7 @@ func (p *Proxy) registerCode(w http.ResponseWriter, r *http.Request, a *app, fi 
 
 	// The account exists from here on, whatever happens to the session.
 	ns, ok := p.startSession(ctx, w, r, a, fi, config.OpRegister, sess, u, pend.Remember,
-		append(slices.Clone(pend.Methods), session.MethodOTP))
+		append(slices.Clone(pend.Methods), method))
 	if !ok {
 		p.log.Error("account was registered but no session could be started; the user can log in",
 			"app", a.name, "user_id", u.ID, "invitation_id", inv.ID)

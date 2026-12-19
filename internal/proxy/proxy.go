@@ -24,6 +24,7 @@ import (
 	"github.com/arturormk/loginproxy/internal/ratelimit"
 	"github.com/arturormk/loginproxy/internal/realm"
 	"github.com/arturormk/loginproxy/internal/session"
+	"github.com/arturormk/loginproxy/internal/webauthn"
 )
 
 // Deps are the services the proxy authenticates against. They may be nil
@@ -56,6 +57,8 @@ type Proxy struct {
 	now        func() time.Time
 	// challenges serves key_login endpoints (ADR 0021).
 	challenges *challenges
+	// passkeyChallenges serves WebAuthn ceremonies (ADR 0022).
+	passkeyChallenges *challenges
 }
 
 type route struct {
@@ -84,6 +87,10 @@ type app struct {
 	accessTokens bool
 	// keyTokenLifetime is the lifetime of tokens from key_login.
 	keyTokenLifetime time.Duration
+	// rp is the scope's WebAuthn relying party; nil when the realm does
+	// not enable passkeys (ADR 0022).
+	rp     *webauthn.RelyingParty
+	rpName string
 	// varsMax is the session variable limit in bytes; 0 means disabled.
 	varsMax int
 }
@@ -107,6 +114,9 @@ type forwardInfo struct {
 	endedSessionID, endedUserID       string
 	invitationID                      string
 	pending, recoveryCodes            string
+	factors                           string
+	// passkeyID is the passkey an operation used, for the audit log.
+	passkeyID string
 
 	// pendingTokens are the request's pending authentication cookies.
 	pendingTokens []string
@@ -170,7 +180,8 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 		m:   newProxyMetrics(deps.Metrics),
 		now: time.Now,
 
-		challenges: newChallenges(),
+		challenges:        newChallenges(challengeTTL),
+		passkeyChallenges: newChallenges(passkeyChallengeTTL),
 	}
 	if deps.Metrics != nil {
 		deps.Metrics.NewCollected("loginproxy_rate_limit_entries",
@@ -199,6 +210,10 @@ func New(cfg *config.Config, deps Deps) *Proxy {
 			a.endpoints = ac.Endpoint
 			a.accessTokens = ac.AccessTokens
 			a.keyTokenLifetime = sc.KeyTokenLifetime.D()
+			if sc.Passkeys != nil {
+				a.rp = &webauthn.RelyingParty{ID: sc.Passkeys.RPID, Origins: sc.Passkeys.Origins}
+				a.rpName = sc.Passkeys.RPName
+			}
 			if ac.SessionVariables.Enabled {
 				a.varsMax = ac.SessionVariables.MaxBytes
 			}
@@ -231,6 +246,7 @@ func (p *Proxy) RunMaintenance(ctx context.Context) {
 			p.ipLimit.Sweep()
 			p.acctLimit.Sweep()
 			p.challenges.sweep(p.now())
+			p.passkeyChallenges.sweep(p.now())
 		}
 	}
 }
@@ -295,6 +311,7 @@ func (fi *forwardInfo) apply(h http.Header) {
 	set(protocol.HeaderOperation, fi.operation)
 	set(protocol.HeaderResult, fi.result)
 	set(protocol.HeaderPending, fi.pending)
+	set(protocol.HeaderFactors, fi.factors)
 	set(protocol.HeaderResultReason, fi.reason)
 	set(protocol.HeaderResultDetail, fi.detail)
 	set(protocol.HeaderEndedSessionID, fi.endedSessionID)

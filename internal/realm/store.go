@@ -126,6 +126,25 @@ var migrations = []string{
 	) STRICT;
 	CREATE INDEX ssh_keys_user ON ssh_keys (user_id);
 	`,
+	// 6: passkeys (ADR 0022).
+	`
+	CREATE TABLE passkeys (
+		id              TEXT PRIMARY KEY,
+		credential_id   BLOB NOT NULL UNIQUE,
+		user_id         TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+		rp_id           TEXT NOT NULL,
+		public_key      BLOB NOT NULL,        -- COSE_Key
+		algorithm       INTEGER NOT NULL,
+		sign_count      INTEGER NOT NULL,
+		aaguid          BLOB,                 -- authenticator model, unverified
+		backup_eligible INTEGER NOT NULL CHECK (backup_eligible IN (0, 1)),
+		transports      TEXT NOT NULL,        -- comma-separated hints for the browser
+		name            TEXT NOT NULL,
+		created_at      INTEGER NOT NULL,
+		last_used_at    INTEGER
+	) STRICT;
+	CREATE INDEX passkeys_user ON passkeys (user_id);
+	`,
 }
 
 // Store is the SQLite persistence of one realm.

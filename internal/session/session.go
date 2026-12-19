@@ -272,6 +272,8 @@ const (
 	MethodPassword     = "pwd"
 	MethodOTP          = "otp"
 	MethodRecoveryCode = "rec"
+	// MethodPasskey is proof of possession of a passkey (RFC 8176 "pop").
+	MethodPasskey = "pop"
 )
 
 // CreateWith is Create for a session authenticated by the given methods.

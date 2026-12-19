@@ -53,8 +53,11 @@ const RecoveryCodeCount = 10
 // MFAState describes an account's second factor, for administrators and
 // for deciding what a login needs.
 type MFAState struct {
+	// Enrolled means the account has a factor: a TOTP secret or a passkey.
 	Enrolled          bool       `json:"enrolled"`
-	EnrolledAt        *time.Time `json:"enrolled_at,omitempty"`
+	TOTP              bool       `json:"totp"`
+	Passkeys          int        `json:"passkeys"`
+	EnrolledAt        *time.Time `json:"enrolled_at,omitempty"` // of the TOTP secret
 	RecoveryCodesLeft int        `json:"recovery_codes_left"`
 	// EnrollBy is when enrollment closes for an account without a factor;
 	// nil leaves it open.
@@ -133,18 +136,20 @@ func (r *Realm) MFAState(ctx context.Context, id string) (MFAState, error) {
 	err := r.store.db.QueryRowContext(ctx, `
 		SELECT u.mfa_enroll_by, t.enrolled_at,
 		       (SELECT count(*) FROM mfa_recovery_codes c WHERE c.user_id = u.id AND c.used_at IS NULL),
+		       (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id),
 		       f.failures, f.locked_until
 		FROM users u
 		LEFT JOIN mfa_totp t ON t.user_id = u.id
 		LEFT JOIN mfa_failures f ON f.subject = 'u:' || u.id
-		WHERE u.id = ?`, id).Scan(&enrollBy, &enrolledAt, &st.RecoveryCodesLeft, &failures, &locked)
+		WHERE u.id = ?`, id).Scan(&enrollBy, &enrolledAt, &st.RecoveryCodesLeft, &st.Passkeys, &failures, &locked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MFAState{}, ErrNotFound
 	}
 	if err != nil {
 		return MFAState{}, err
 	}
-	st.Enrolled = enrolledAt.Valid
+	st.TOTP = enrolledAt.Valid
+	st.Enrolled = st.TOTP || st.Passkeys > 0
 	st.EnrolledAt = nullTime(enrolledAt)
 	if !st.Enrolled {
 		st.EnrollBy = nullTime(enrollBy)
@@ -420,7 +425,7 @@ func (r *Realm) EnrollTOTP(ctx context.Context, id string, secret []byte, code s
 		return nil, err
 	}
 	defer tx.Rollback()
-	codes, err := r.enrollTx(ctx, tx, id, secret, step, mode)
+	codes, err := r.enrollTx(ctx, tx, id, mode, r.storeTOTP(secret, step))
 	if err != nil {
 		return nil, err
 	}
@@ -446,16 +451,33 @@ const (
 	EnrollReplace
 )
 
-// enrollTx stores a confirmed factor inside a transaction. With
-// EnrollFirst it fails with AuthError reason "already_enrolled" or
-// "enrollment_closed".
-func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, secret []byte, step int64, mode EnrollMode) ([]string, error) {
+// factorStore writes a confirmed factor inside an enrollment transaction.
+type factorStore func(ctx context.Context, tx *sql.Tx, id string, now int64) error
+
+// storeTOTP stores a TOTP secret confirmed at step.
+func (r *Realm) storeTOTP(secret []byte, step int64) factorStore {
+	return func(ctx context.Context, tx *sql.Tx, id string, now int64) error {
+		_, err := tx.ExecContext(ctx, `
+		INSERT INTO mfa_totp (user_id, secret, last_step, enrolled_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret,
+			last_step = excluded.last_step, enrolled_at = excluded.enrolled_at`,
+			id, r.mfa.Key.Seal(secret, r.secretContext(id)...), step, now)
+		return err
+	}
+}
+
+// enrollTx stores a confirmed factor inside a transaction, with new
+// recovery codes. With EnrollFirst it fails with AuthError reason
+// "already_enrolled" or "enrollment_closed". With EnrollReplace every
+// factor the account had, TOTP secret and passkeys, is removed first
+// (ADR 0022): after a lost device, whatever it held is not trusted.
+func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, mode EnrollMode, store factorStore) ([]string, error) {
 	var kind Kind
 	var status Status
 	var enrollBy sql.NullInt64
 	var enrolled bool
-	err := tx.QueryRowContext(ctx, `SELECT kind, status, mfa_enroll_by,
-		EXISTS (SELECT 1 FROM mfa_totp WHERE user_id = users.id) FROM users WHERE id = ?`, id).Scan(&kind, &status, &enrollBy, &enrolled)
+	err := tx.QueryRowContext(ctx, `SELECT kind, status, mfa_enroll_by, `+hasFactorSQL+` FROM users WHERE id = ?`, id).
+		Scan(&kind, &status, &enrollBy, &enrolled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -477,11 +499,14 @@ func (r *Realm) enrollTx(ctx context.Context, tx *sql.Tx, id string, secret []by
 		}
 	}
 	now := toMillis(r.now())
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO mfa_totp (user_id, secret, last_step, enrolled_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret,
-			last_step = excluded.last_step, enrolled_at = excluded.enrolled_at`,
-		id, r.mfa.Key.Seal(secret, r.secretContext(id)...), step, now); err != nil {
+	if mode == EnrollReplace {
+		for _, q := range []string{"DELETE FROM mfa_totp WHERE user_id = ?", "DELETE FROM passkeys WHERE user_id = ?"} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := store(ctx, tx, id, now); err != nil {
 		return nil, err
 	}
 	codes, err := r.replaceRecoveryCodes(ctx, tx, id, now)
@@ -537,6 +562,7 @@ func (r *Realm) ResetMFA(ctx context.Context, id string) error {
 	}
 	for _, q := range []string{
 		"DELETE FROM mfa_totp WHERE user_id = ?",
+		"DELETE FROM passkeys WHERE user_id = ?",
 		"DELETE FROM mfa_recovery_codes WHERE user_id = ?",
 	} {
 		if _, err := tx.ExecContext(ctx, q, id); err != nil {
@@ -568,7 +594,7 @@ func (r *Realm) OpenEnrollment(ctx context.Context, id string, until *time.Time)
 func (r *Realm) OpenEnrollmentAll(ctx context.Context, until *time.Time) (int, error) {
 	res, err := r.store.db.ExecContext(ctx, `
 		UPDATE users SET mfa_enroll_by = ?, updated_at = ?
-		WHERE kind = 'person' AND id NOT IN (SELECT user_id FROM mfa_totp)`,
+		WHERE kind = 'person' AND NOT `+hasFactorSQL,
 		timeOrNull(until), toMillis(r.now()))
 	if err != nil {
 		return 0, err

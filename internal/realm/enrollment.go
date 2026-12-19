@@ -103,6 +103,12 @@ func (r *Realm) EnrollWithInvitation(ctx context.Context, userID, invitationID s
 	if err != nil {
 		return nil, err
 	}
+	return r.enrollWithInvitation(ctx, userID, invitationID, r.storeTOTP(secret, step))
+}
+
+// enrollWithInvitation stores a confirmed factor and consumes the
+// enrollment invitation, in one transaction.
+func (r *Realm) enrollWithInvitation(ctx context.Context, userID, invitationID string, store factorStore) ([]string, error) {
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -122,7 +128,7 @@ func (r *Realm) EnrollWithInvitation(ctx context.Context, userID, invitationID s
 	if why := enrollmentProblem(inv, rec.User); why != "" {
 		return nil, &InvitationError{Reason: why, InvitationID: inv.ID}
 	}
-	codes, err := r.enrollTx(ctx, tx, userID, secret, step, EnrollReplace)
+	codes, err := r.enrollTx(ctx, tx, userID, EnrollReplace, store)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +138,7 @@ func (r *Realm) EnrollWithInvitation(ctx context.Context, userID, invitationID s
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	r.log.Info("totp enrolled with an invitation", "user_id", userID, "invitation_id", inv.ID)
+	r.log.Info("factor enrolled with an invitation", "user_id", userID, "invitation_id", inv.ID)
 	return codes, nil
 }
 
@@ -149,6 +155,12 @@ func (r *Realm) RegisterWithTOTP(ctx context.Context, pr PreparedRegistration, s
 	if err != nil {
 		return User{}, Invitation{}, nil, err
 	}
+	return r.registerWithFactor(ctx, pr, r.storeTOTP(secret, step))
+}
+
+// registerWithFactor creates the account of a prepared registration with
+// its first factor, in one transaction.
+func (r *Realm) registerWithFactor(ctx context.Context, pr PreparedRegistration, store factorStore) (User, Invitation, []string, error) {
 	tx, err := r.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return User{}, Invitation{}, nil, err
@@ -158,13 +170,13 @@ func (r *Realm) RegisterWithTOTP(ctx context.Context, pr PreparedRegistration, s
 	if err != nil {
 		return User{}, Invitation{}, nil, err
 	}
-	codes, err := r.enrollTx(ctx, tx, rec.ID, secret, step, EnrollFirst)
+	codes, err := r.enrollTx(ctx, tx, rec.ID, EnrollFirst, store)
 	if err != nil {
 		return User{}, Invitation{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return User{}, Invitation{}, nil, err
 	}
-	r.log.Info("user registered with totp", "user_id", rec.ID, "invitation_id", inv.ID, "application", pr.Application)
+	r.log.Info("user registered with a factor", "user_id", rec.ID, "invitation_id", inv.ID, "application", pr.Application)
 	return rec.User, inv, codes, nil
 }

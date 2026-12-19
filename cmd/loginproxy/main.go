@@ -436,6 +436,7 @@ func openRealms(cfg *config.Config, logger *slog.Logger) (*realm.Manager, error)
 			Hasher:    hasher,
 			Logger:    logger,
 			MFA:       mfa,
+			Passkeys:  realm.PasskeyOptions{Enabled: rc.Passkeys.Enabled, Passwordless: rc.Passkeys.Passwordless},
 		}))
 	}
 	return realm.NewManager(realms...), nil

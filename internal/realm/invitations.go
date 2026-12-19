@@ -340,6 +340,10 @@ func (r *Realm) Register(ctx context.Context, reg Registration) (User, Invitatio
 // created only when the user confirms an authenticator (ADR 0020). It holds
 // no plaintext password.
 type PreparedRegistration struct {
+	// UserID is the account's UUID, chosen when the registration is
+	// prepared so that a passkey can be bound to it before the account
+	// exists (ADR 0022).
+	UserID       string `json:"user_id,omitempty"`
 	Username     string `json:"username"`
 	PasswordHash string `json:"password_hash,omitempty"`
 	InvitationID string `json:"invitation_id"`
@@ -375,7 +379,7 @@ func (r *Realm) PrepareRegistration(ctx context.Context, reg Registration, withP
 	case !errors.Is(err, ErrNotFound):
 		return PreparedRegistration{}, Invitation{}, err
 	}
-	pr := PreparedRegistration{Username: reg.Username, InvitationID: inv.ID, Application: reg.Application}
+	pr := PreparedRegistration{UserID: r.newID(), Username: reg.Username, InvitationID: inv.ID, Application: reg.Application}
 	if withPassword {
 		if pr.PasswordHash, err = r.hasher.Hash(ctx, n); err != nil {
 			return PreparedRegistration{}, Invitation{}, err
@@ -414,9 +418,12 @@ func (r *Realm) registerTx(ctx context.Context, tx *sql.Tx, pr PreparedRegistrat
 		rec.HasPassword, rec.PasswordChangedAt = true, &now
 	}
 	for range 3 {
-		rec.ID = r.newID()
+		rec.ID = pr.UserID
+		if rec.ID == "" {
+			rec.ID = r.newID()
+		}
 		err = insertTx(ctx, tx, rec, key)
-		if !errors.Is(err, errIDTaken) {
+		if !errors.Is(err, errIDTaken) || pr.UserID != "" {
 			break
 		}
 		r.log.Error("generated user ID collided with an existing or deleted account; retrying")

@@ -33,7 +33,24 @@ type SessionScope struct {
 	// SSH key at a key_login endpoint (ADR 0021). Default 1h.
 	KeyTokenLifetime Duration `yaml:"key_token_lifetime"`
 
+	// Passkeys names the relying party of the scope's passkeys; required
+	// when its realm enables them (ADR 0022).
+	Passkeys *ScopePasskeys `yaml:"passkeys"`
+
 	Cookie CookieConfig `yaml:"cookie"`
+}
+
+// ScopePasskeys is the WebAuthn relying party of a session scope.
+type ScopePasskeys struct {
+	// RPID is the domain passkeys are bound to: the host of every origin,
+	// or a parent domain of it.
+	RPID string `yaml:"rp_id"`
+	// RPName is shown by authenticators. Default: the realm's TOTP issuer,
+	// or its name.
+	RPName string `yaml:"rp_name"`
+	// Origins are the pages allowed to use passkeys. Default:
+	// https://<rp_id>.
+	Origins []string `yaml:"origins"`
 }
 
 // CookieConfig controls the session cookie of a scope.
@@ -158,6 +175,10 @@ type Endpoints struct {
 	// code, the secret or the recovery codes of a TOTP enrollment
 	// (ADR 0020). Only in realms that use TOTP.
 	MFASetup string `yaml:"mfa_setup"`
+	// Passkey is "POST /path": LoginProxy answers it itself, serving the
+	// browser helper script to GET and WebAuthn options and passkey
+	// management to POST (ADR 0022). Only in realms with passkeys.
+	Passkey string `yaml:"passkey"`
 	// KeyLogin is "POST /path": LoginProxy answers it itself, issuing a
 	// challenge to GET and exchanging a challenge signed with a service
 	// account's SSH key for an access token on POST (ADR 0021). Only in
@@ -174,6 +195,7 @@ const (
 	OpRegister  = "register"
 	OpMFASetup  = "mfa_setup"
 	OpKeyLogin  = "key_login"
+	OpPasskey   = "passkey"
 )
 
 // LoginRateLimit configures brute-force protection for authentication
@@ -260,6 +282,16 @@ func (c *Config) validateSessions(p *problems) {
 		}
 		if s.KeyTokenLifetime < Duration(time.Minute) || s.KeyTokenLifetime > MaxKeyTokenLifetime {
 			p.add("%s.key_token_lifetime: must be at least 1m and at most 30d", where)
+		}
+		if rc := c.Realms[s.Realm]; rc != nil {
+			switch {
+			case rc.Passkeys.Enabled && s.Passkeys == nil:
+				p.add("%s.passkeys.rp_id: required because realm %q enables passkeys", where, s.Realm)
+			case !rc.Passkeys.Enabled && s.Passkeys != nil:
+				p.add("%s.passkeys: realm %q does not enable passkeys", where, s.Realm)
+			case s.Passkeys != nil:
+				s.Passkeys.validate(where+".passkeys", s.Realm, rc, p)
+			}
 		}
 
 		ck := &s.Cookie
@@ -368,6 +400,7 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 		{OpRegister, a.Endpoints.Register},
 		{OpMFASetup, a.Endpoints.MFASetup},
 		{OpKeyLogin, a.Endpoints.KeyLogin},
+		{OpPasskey, a.Endpoints.Passkey},
 	} {
 		if e.spec == "" {
 			continue
@@ -387,8 +420,8 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 			continue
 		}
 		a.Endpoint[key] = e.op
-		if e.op == OpKeyLogin {
-			// The same path issues challenges to GET.
+		if e.op == OpKeyLogin || e.op == OpPasskey {
+			// The same path answers GET: challenges, or the script.
 			get := "GET " + pth
 			if other, dup := a.Endpoint[get]; dup {
 				p.add("%s.endpoints.%s: same path as %s", where, e.op, other)
@@ -402,6 +435,9 @@ func (a *Application) validate(name string, c *Config, p *problems) {
 	}
 
 	rc := c.Realms[a.RealmName]
+	if a.Endpoints.Passkey != "" && rc != nil && !rc.Passkeys.Enabled {
+		p.add("%s.endpoints.passkey: realm %q does not enable passkeys", where, a.RealmName)
+	}
 	if a.Endpoints.Register != "" && rc != nil && rc.Registration != RegistrationInvitation {
 		p.add("%s.endpoints.register: realm %q does not allow registration (set realms.%s.registration: invitation)",
 			where, a.RealmName, a.RealmName)
@@ -480,4 +516,64 @@ func (l *LoginRateLimit) validate(p *problems) {
 	if l.Lockout < Duration(time.Second) || l.MaxLockout < l.Lockout || l.MaxLockout > Duration(24*time.Hour) {
 		p.add("login_rate_limit: lockout must be at least 1s and at most max_lockout (at most 24h)")
 	}
+}
+
+// MaxRPNameLength bounds passkeys.rp_name, which authenticators show.
+const MaxRPNameLength = 64
+
+func (pk *ScopePasskeys) validate(where, realmName string, rc *Realm, p *problems) {
+	id := pk.RPID
+	if id == "" || id != strings.ToLower(id) || !validDomain(id) {
+		p.add("%s.rp_id: %q must be a lower-case domain name such as example.org", where, id)
+		return
+	}
+	if pk.RPName == "" {
+		pk.RPName = realmName
+		if rc.TOTP != nil && rc.TOTP.Issuer != "" {
+			pk.RPName = rc.TOTP.Issuer
+		}
+	}
+	if len(pk.RPName) > MaxRPNameLength || strings.IndexFunc(pk.RPName, func(c rune) bool { return c < 0x20 || c == 0x7f }) >= 0 {
+		p.add("%s.rp_name: at most %d bytes, without control characters", where, MaxRPNameLength)
+	}
+	if len(pk.Origins) == 0 {
+		pk.Origins = []string{"https://" + id}
+	}
+	for _, o := range pk.Origins {
+		u, err := url.Parse(o)
+		if err != nil || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil ||
+			o != u.Scheme+"://"+u.Host {
+			p.add("%s.origins: %q must be an origin such as https://app.example.org", where, o)
+			continue
+		}
+		host := u.Hostname()
+		switch {
+		case u.Scheme == "http" && host == "localhost":
+			// Browsers treat http://localhost as secure, for development.
+		case u.Scheme != "https":
+			p.add("%s.origins: %q must use https (http only for localhost)", where, o)
+		}
+		if host != id && !strings.HasSuffix(host, "."+id) {
+			p.add("%s.origins: the host of %q is not %s or a subdomain of it", where, o, id)
+		}
+	}
+}
+
+// validDomain reports whether s is a DNS name of letters, digits and
+// hyphens, or "localhost".
+func validDomain(s string) bool {
+	if len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }

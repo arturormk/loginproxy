@@ -280,7 +280,7 @@ func TestKeyLoginRateLimit(t *testing.T) {
 }
 
 func TestChallenges(t *testing.T) {
-	c := newChallenges()
+	c := newChallenges(challengeTTL)
 	now := time.Now()
 	s := c.issue("api", now)
 	if err := c.claim("other", s, now); !errors.Is(err, errChallenge) {
@@ -296,7 +296,7 @@ func TestChallenges(t *testing.T) {
 		t.Errorf("reuse: %v", err)
 	}
 	// Another process (another key) did not issue it.
-	if err := newChallenges().claim("api", c.issue("api", now), now); !errors.Is(err, errChallenge) {
+	if err := newChallenges(challengeTTL).claim("api", c.issue("api", now), now); !errors.Is(err, errChallenge) {
 		t.Errorf("foreign: %v", err)
 	}
 

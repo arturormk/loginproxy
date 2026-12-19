@@ -95,6 +95,19 @@ type Realm struct {
 	Authentication string `yaml:"authentication"`
 	// TOTP configures authenticator-app codes; only in realms that use them.
 	TOTP *TOTP `yaml:"totp"`
+	// Passkeys lets accounts use passkeys (ADR 0022).
+	Passkeys RealmPasskeys `yaml:"passkeys"`
+}
+
+// RealmPasskeys is a realm's passkey policy (ADR 0022).
+type RealmPasskeys struct {
+	// Enabled lets users register passkeys. In password+totp realms a
+	// passkey is a second factor.
+	Enabled bool `yaml:"enabled"`
+	// Passwordless lets a passkey alone sign in, with user verification.
+	// Required in password and totp realms, where a passkey is not a
+	// second factor.
+	Passwordless bool `yaml:"passwordless"`
 }
 
 // TOTP configures authenticator-app codes for a realm (ADR 0020).
@@ -297,13 +310,13 @@ func (c *Config) validateRealms(p *problems) {
 
 	totpRealms := 0
 	for _, r := range c.Realms {
-		if r != nil && r.UsesTOTP() {
+		if r != nil && (r.UsesTOTP() || r.Passkeys.Enabled) {
 			totpRealms++
 		}
 	}
 	switch k := c.MFA.KeyFile; {
 	case k == "" && totpRealms > 0:
-		p.add("mfa.key_file: required when a realm uses TOTP (create one with loginproxyctl mfa keygen)")
+		p.add("mfa.key_file: required when a realm uses TOTP or passkeys (create one with loginproxyctl mfa keygen)")
 	case k != "" && (!filepath.IsAbs(k) || filepath.Clean(k) != k):
 		p.add("mfa.key_file: must be an absolute, clean path")
 	}
@@ -378,6 +391,13 @@ func (r *Realm) validateAuthentication(name, where string, p *problems) {
 	case AuthTOTP:
 	default:
 		p.add("%s.authentication: must be password, password+totp or totp", where)
+	}
+	switch pk := r.Passkeys; {
+	case pk.Passwordless && !pk.Enabled:
+		p.add("%s.passkeys.passwordless: requires enabled: true", where)
+	case pk.Enabled && !pk.Passwordless && r.Authentication != AuthPasswordTOTP:
+		p.add("%s.passkeys: in %s realms a passkey is only useful for passwordless login; set passwordless: true",
+			where, r.Authentication)
 	}
 	if !r.UsesTOTP() {
 		if r.TOTP != nil {

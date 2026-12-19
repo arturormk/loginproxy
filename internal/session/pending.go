@@ -20,7 +20,21 @@ import (
 const (
 	StageTOTP           = "totp"
 	StageTOTPEnrollment = "totp_enrollment"
+	// StageSecondFactor is the second step of a login by an account that
+	// has passkeys: a TOTP code or a passkey (ADR 0022).
+	StageSecondFactor = "second_factor"
+	// StageFactorEnrollment is an enrollment in a realm with passkeys: an
+	// authenticator app or a passkey.
+	StageFactorEnrollment = "factor_enrollment"
 )
+
+// IsSecondStep reports whether stage waits for a second factor.
+func IsSecondStep(stage string) bool { return stage == StageTOTP || stage == StageSecondFactor }
+
+// IsEnrollment reports whether stage waits for a factor to be enrolled.
+func IsEnrollment(stage string) bool {
+	return stage == StageTOTPEnrollment || stage == StageFactorEnrollment
+}
 
 // Limits of a pending authentication.
 const (

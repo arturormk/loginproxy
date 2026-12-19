@@ -44,13 +44,14 @@ const (
 type challenges struct {
 	key [32]byte // random per process: a restart invalidates every challenge
 	max int
+	ttl time.Duration
 
 	mu   sync.Mutex
 	used map[string]time.Time // challenge -> expiry
 }
 
-func newChallenges() *challenges {
-	c := &challenges{max: maxUsedChallenges, used: map[string]time.Time{}}
+func newChallenges(ttl time.Duration) *challenges {
+	c := &challenges{max: maxUsedChallenges, ttl: ttl, used: map[string]time.Time{}}
 	if _, err := rand.Read(c.key[:]); err != nil {
 		panic(err)
 	}
@@ -68,7 +69,7 @@ func (c *challenges) mac(app string, head []byte) []byte {
 // issue returns a new challenge for an application.
 func (c *challenges) issue(app string, now time.Time) string {
 	raw := make([]byte, challengeRaw)
-	binary.BigEndian.PutUint64(raw, uint64(now.Add(challengeTTL).UnixMilli()))
+	binary.BigEndian.PutUint64(raw, uint64(now.Add(c.ttl).UnixMilli()))
 	if _, err := rand.Read(raw[8 : 8+challengeRandom]); err != nil {
 		panic(err)
 	}

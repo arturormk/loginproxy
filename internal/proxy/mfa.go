@@ -33,7 +33,7 @@ const (
 )
 
 // loginFields are the credential fields of a login in a TOTP realm.
-var loginFields = []string{"username", "password", "remember", "otp", "recovery_code", "invitation"}
+var loginFields = []string{"username", "password", "remember", "otp", "recovery_code", "invitation", "passkey"}
 
 // loginMFA is the login operation of a realm that uses TOTP. It sorts the
 // body into one of the login steps:
@@ -66,6 +66,11 @@ func (p *Proxy) loginMFA(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		return false
 	}
 	switch {
+	case has("passkey"):
+		if has("username") || has("password") || has("invitation") || codes > 0 {
+			return malformed("a passkey is sent alone")
+		}
+		return p.loginPasskey(w, r, a, fi, sess, body)
 	case codes > 1:
 		return malformed("a login step sends one code")
 	case has("invitation"):
@@ -130,14 +135,24 @@ func (p *Proxy) loginMFA(w http.ResponseWriter, r *http.Request, a *app, fi *for
 		return p.unavailable(w, r, fi, config.OpLogin, "read factor state", err)
 	}
 	if st.Enrolled {
-		return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTP, []string{session.MethodPassword}, remember, nil)
+		if st.Passkeys == 0 || a.rp == nil {
+			return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTP, []string{session.MethodPassword}, remember, nil)
+		}
+		if !p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageSecondFactor, []string{session.MethodPassword}, remember, nil) {
+			return false
+		}
+		fi.factors = factorPasskey
+		if st.TOTP {
+			fi.factors = factorTOTP + "," + factorPasskey
+		}
+		return true
 	}
 	if !st.EnrollmentOpen(p.now()) {
 		p.audit(r, fi, "auth.login", audit.Failure, "reason", reasonEnrollmentClosed, "user_id", u.ID)
 		fi.result, fi.reason = resultFailure, reasonEnrollmentClosed
 		return true
 	}
-	return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTPEnrollment,
+	return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, a.enrollmentStage(),
 		[]string{session.MethodPassword}, remember, &enrollment{})
 }
 
@@ -197,7 +212,7 @@ func (p *Proxy) loginCodeOnly(w http.ResponseWriter, r *http.Request, a *app, fi
 	}
 	if kind == "recovery_code" {
 		p.audit(r, fi, "auth.mfa_recovery_used", audit.Success, "user_id", u.ID)
-		return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTPEnrollment,
+		return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, a.enrollmentStage(),
 			[]string{session.MethodRecoveryCode}, remember, &enrollment{})
 	}
 	return p.completeLogin(w, r, a, fi, sess, u.ID, remember, []string{session.MethodOTP}, nil, false)
@@ -237,7 +252,7 @@ func (p *Proxy) loginInvitation(w http.ResponseWriter, r *http.Request, a *app, 
 	if !p.dropPending(ctx, w, r, a, fi) {
 		return false
 	}
-	return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, session.StageTOTPEnrollment,
+	return p.beginPending(w, r, a, fi, u.ID, config.OpLogin, a.enrollmentStage(),
 		[]string{}, remember, &enrollment{InvitationID: inv.ID})
 }
 
@@ -290,7 +305,7 @@ func sealEnrollment(rl *realm.Realm, pendingID string, e *enrollment) ([]byte, e
 // errBadEnrollment means the pending authentication cannot be completed:
 // it holds none, or one in an older format.
 func openEnrollment(rl *realm.Realm, pend session.Pending) (*enrollment, error) {
-	if pend.Stage != session.StageTOTPEnrollment || len(pend.Data) == 0 {
+	if !session.IsEnrollment(pend.Stage) || len(pend.Data) == 0 {
 		return nil, errBadEnrollment
 	}
 	data, err := rl.OpenPending(pend.Data, pend.ID)
@@ -354,7 +369,7 @@ func (p *Proxy) beginPending(w http.ResponseWriter, r *http.Request, a *app, fi 
 		return p.unavailable(w, r, fi, op, "create pending authentication", err)
 	}
 	fi.pendingCookie = pendingCookie(a.pendingCookie, token, a.cookieSecure, session.PendingLifetime)
-	fi.result, fi.pending = resultPending, stage
+	fi.result, fi.pending, fi.factors = resultPending, stage, stageFactors(stage)
 	p.audit(r, fi, "auth.mfa_pending", audit.Success, attrs...)
 	return true
 }
@@ -432,10 +447,17 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 	}
 	attrs := []any{"user_id", pend.UserID, "pending_id", pend.ID, "stage", pend.Stage}
 
+	secondStep := session.IsSecondStep(pend.Stage)
 	switch {
-	case pend.Stage == session.StageTOTP && kind == "otp":
+	case secondStep && kind == "otp":
 		err = a.realm.VerifyTOTP(ctx, pend.UserID, code)
-	case pend.Stage == session.StageTOTP:
+		var ae *realm.AuthError
+		if errors.As(err, &ae) && ae.Reason == "no_factor" && pend.Stage == session.StageSecondFactor {
+			// An account with passkeys but no authenticator app: a wrong
+			// code, not a changed account.
+			ae.Reason = "no_totp"
+		}
+	case secondStep:
 		err = a.realm.UseRecoveryCode(ctx, pend.UserID, code)
 	case kind == "otp":
 		e, oerr := openEnrollment(a.realm, pend)
@@ -449,7 +471,7 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		// A recovery code does not confirm an enrollment.
 		err = &realm.AuthError{Reason: "invalid_code", UserID: pend.UserID}
 	}
-	if !p.codeOutcome(w, r, a, fi, pend, err, attrs) {
+	if !p.codeOutcome(w, r, a, fi, pend, err, attrs, reasonInvalidCode) {
 		return false
 	}
 	if fi.result != "" {
@@ -457,25 +479,26 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 	}
 
 	switch {
-	case pend.Stage == session.StageTOTP && kind == "recovery_code":
+	case secondStep && kind == "recovery_code":
 		// The lost authenticator is replaced in the same flow.
 		data, err := sealEnrollment(a.realm, pend.ID, &enrollment{Secret: a.realm.NewTOTPSecret()})
 		if err != nil {
 			return p.unavailable(w, r, fi, config.OpLogin, "seal enrollment secret", err)
 		}
 		methods := append(slices.Clone(pend.Methods), session.MethodRecoveryCode)
-		if _, err := p.sessions.AdvancePending(ctx, pend.ID, session.StageTOTPEnrollment, methods, data); errors.Is(err, session.ErrNoPending) {
+		stage := a.enrollmentStage()
+		if _, err := p.sessions.AdvancePending(ctx, pend.ID, stage, methods, data); errors.Is(err, session.ErrNoPending) {
 			return p.pendingGone(r, a, fi, attrs)
 		} else if err != nil {
 			return p.unavailable(w, r, fi, config.OpLogin, "advance pending authentication", err)
 		}
 		// The same token, with a cookie lifetime matching the new expiry.
 		fi.pendingCookie = pendingCookie(a.pendingCookie, fi.pendingTokens[0], a.cookieSecure, session.PendingLifetime)
-		fi.result, fi.pending = resultPending, session.StageTOTPEnrollment
+		fi.result, fi.pending, fi.factors = resultPending, stage, stageFactors(stage)
 		p.audit(r, fi, "auth.mfa_recovery_used", audit.Success, attrs...)
 		return true
 
-	case pend.Stage == session.StageTOTP:
+	case secondStep:
 		if err := p.sessions.ConsumePending(ctx, pend.ID); errors.Is(err, session.ErrNoPending) {
 			return p.pendingGone(r, a, fi, attrs)
 		} else if err != nil {
@@ -484,57 +507,104 @@ func (p *Proxy) loginCode(w http.ResponseWriter, r *http.Request, a *app, fi *fo
 		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), nil, false)
 
 	default: // enrollment confirmed
-		// Claim the attempt first: of two concurrent confirmations only
-		// one may store the factor, or the recovery codes shown to the
-		// winner could be replaced by the loser's.
-		if err := p.sessions.ConsumePending(ctx, pend.ID); errors.Is(err, session.ErrNoPending) {
-			return p.pendingGone(r, a, fi, attrs)
-		} else if err != nil {
-			return p.unavailable(w, r, fi, config.OpLogin, "complete pending authentication", err)
-		}
 		e, err := openEnrollment(a.realm, pend)
 		if err != nil {
 			return p.unavailable(w, r, fi, config.OpLogin, "open enrollment secret", err)
 		}
-		var codes []string
-		// A factor replaced after a lost phone ends the account's other
-		// sessions, as a password change does: whoever has the phone may
-		// hold one.
-		replacing := e.InvitationID != "" || slices.Contains(pend.Methods, session.MethodRecoveryCode)
-		if e.InvitationID != "" {
-			codes, err = a.realm.EnrollWithInvitation(ctx, pend.UserID, e.InvitationID, e.Secret, code)
-		} else {
-			// Only a recovery code allows replacing a factor; otherwise the
-			// realm refuses if one was enrolled since the first step.
-			mode := realm.EnrollFirst
-			if replacing {
-				mode = realm.EnrollReplace
+		return p.finishEnrollment(w, r, a, fi, sess, pend, e, attrs, factorTOTP, func(mode realm.EnrollMode) ([]string, error) {
+			if e.InvitationID != "" {
+				return a.realm.EnrollWithInvitation(ctx, pend.UserID, e.InvitationID, e.Secret, code)
 			}
-			codes, err = a.realm.EnrollTOTP(ctx, pend.UserID, e.Secret, code, mode)
-		}
-		var (
-			ae *realm.AuthError
-			ie *realm.InvitationError
-		)
-		switch {
-		case errors.As(err, &ie):
-			// Revoked or expired since the first step.
-			fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
-			p.invitationFailed(r, fi, "auth.login", p.ipKey(fi), ie)
-			return true
-		case errors.As(err, &ae), errors.Is(err, realm.ErrNotFound), errors.Is(err, realm.ErrServiceAccount):
-			// The account changed since the first step, or the code
-			// expired in the instant between the check and here.
-			fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
-			p.audit(r, fi, "auth.login", audit.Failure, append(attrs, "reason", reasonInvalidCredentials, "detail", errString(err))...)
-			fi.result, fi.reason = resultFailure, reasonInvalidCredentials
-			return true
-		case err != nil:
-			return p.unavailable(w, r, fi, config.OpLogin, "store enrolled factor", err)
-		}
-		p.audit(r, fi, "auth.mfa_enrolled", audit.Success, attrs...)
-		return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember, append(slices.Clone(pend.Methods), session.MethodOTP), codes, replacing)
+			return a.realm.EnrollTOTP(ctx, pend.UserID, e.Secret, code, mode)
+		})
 	}
+}
+
+// finishEnrollment stores the factor a login's enrollment stage confirmed,
+// with enroll, and starts the session.
+func (p *Proxy) finishEnrollment(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, sess *session.Session,
+	pend session.Pending, e *enrollment, attrs []any, factor string, enroll func(realm.EnrollMode) ([]string, error)) bool {
+	// Claim the attempt first: of two concurrent confirmations only one
+	// may store the factor, or the recovery codes shown to the winner
+	// could be replaced by the loser's.
+	if err := p.sessions.ConsumePending(r.Context(), pend.ID); errors.Is(err, session.ErrNoPending) {
+		return p.pendingGone(r, a, fi, attrs)
+	} else if err != nil {
+		return p.unavailable(w, r, fi, config.OpLogin, "complete pending authentication", err)
+	}
+	// A factor replaced after a lost device ends the account's other
+	// sessions, as a password change does: whoever has the device may hold
+	// one. Only a recovery code or an invitation allows replacing factors;
+	// otherwise the realm refuses if one was enrolled since the first step.
+	replacing := e.InvitationID != "" || slices.Contains(pend.Methods, session.MethodRecoveryCode)
+	mode := realm.EnrollFirst
+	if replacing {
+		mode = realm.EnrollReplace
+	}
+	codes, err := enroll(mode)
+	var (
+		ae *realm.AuthError
+		ie *realm.InvitationError
+		pe *realm.PasskeyError
+	)
+	switch {
+	case errors.As(err, &ie):
+		// Revoked or expired since the first step.
+		fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
+		p.invitationFailed(r, fi, "auth.login", p.ipKey(fi), ie)
+		return true
+	case errors.Is(err, realm.ErrPasskeyTaken), errors.As(err, &pe):
+		fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
+		p.audit(r, fi, "auth.login", audit.Failure, append(attrs, "reason", reasonInvalidPasskey, "detail", passkeyErrorDetail(err))...)
+		fi.result, fi.reason = resultFailure, reasonInvalidPasskey
+		return true
+	case errors.As(err, &ae), errors.Is(err, realm.ErrNotFound), errors.Is(err, realm.ErrServiceAccount):
+		// The account changed since the first step, or the code
+		// expired in the instant between the check and here.
+		fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
+		p.audit(r, fi, "auth.login", audit.Failure, append(attrs, "reason", reasonInvalidCredentials, "detail", errString(err))...)
+		fi.result, fi.reason = resultFailure, reasonInvalidCredentials
+		return true
+	case err != nil:
+		return p.unavailable(w, r, fi, config.OpLogin, "store enrolled factor", err)
+	}
+	p.audit(r, fi, "auth.mfa_enrolled", audit.Success, append(attrs, "factor", factor, "replaced", replacing)...)
+	return p.completeLogin(w, r, a, fi, sess, pend.UserID, pend.Remember,
+		append(slices.Clone(pend.Methods), factorMethod(factor)), codes, replacing)
+}
+
+func factorMethod(factor string) string {
+	if factor == factorPasskey {
+		return session.MethodPasskey
+	}
+	return session.MethodOTP
+}
+
+func passkeyErrorDetail(err error) string {
+	var pe *realm.PasskeyError
+	if errors.As(err, &pe) {
+		return pe.Reason
+	}
+	return "passkey_taken"
+}
+
+// enrollmentStage is the stage of an enrollment in this application.
+func (a *app) enrollmentStage() string {
+	if a.rp != nil {
+		return session.StageFactorEnrollment
+	}
+	return session.StageTOTPEnrollment
+}
+
+// stageFactors is X-Auth-Factors for a stage, where the stage decides it.
+func stageFactors(stage string) string {
+	switch stage {
+	case session.StageTOTP, session.StageTOTPEnrollment:
+		return factorTOTP
+	case session.StageFactorEnrollment:
+		return factorTOTP + "," + factorPasskey
+	}
+	return ""
 }
 
 func errString(err error) string {
@@ -548,7 +618,7 @@ func errString(err error) string {
 // codeOutcome handles the result of checking a code. It returns false if it
 // answered the request itself, and sets a failure result when the code was
 // not accepted; with neither, the code was right.
-func (p *Proxy) codeOutcome(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, pend session.Pending, err error, attrs []any) bool {
+func (p *Proxy) codeOutcome(w http.ResponseWriter, r *http.Request, a *app, fi *forwardInfo, pend session.Pending, err error, attrs []any, failReason string) bool {
 	ctx := r.Context()
 	event := "auth." + pend.Operation
 	var (
@@ -581,9 +651,9 @@ func (p *Proxy) codeOutcome(w http.ResponseWriter, r *http.Request, a *app, fi *
 		if left == 0 {
 			fi.pendingCookie = clearingPendingCookie(a.pendingCookie, a.cookieSecure)
 		}
-		p.audit(r, fi, event, audit.Failure, append(attrs, "reason", reasonInvalidCode, "detail", ae.Reason,
+		p.audit(r, fi, event, audit.Failure, append(attrs, "reason", failReason, "detail", ae.Reason,
 			"attempts_left", left)...)
-		fi.result, fi.reason = resultFailure, reasonInvalidCode
+		fi.result, fi.reason = resultFailure, failReason
 		return true
 	}
 	return p.unavailable(w, r, fi, pend.Operation, "check code", err)
@@ -617,6 +687,9 @@ func (p *Proxy) completeLogin(w http.ResponseWriter, r *http.Request, a *app, fi
 	}
 	p.keepRecoveryCodes(ctx, a, fi, ns, recoveryCodes)
 	attrs := []any{"user_id", u.ID, "session_id", ns.ID, "remember", ns.Remember, "methods", fi.methods}
+	if fi.passkeyID != "" {
+		attrs = append(attrs, "passkey_id", fi.passkeyID)
+	}
 	if endOthers {
 		n, err := p.sessions.RevokeUser(ctx, a.realm.Name(), u.ID, ns.ID, session.ReasonMFAReplaced)
 		if err != nil {
