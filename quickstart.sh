@@ -24,10 +24,14 @@
 #     ./quickstart.sh --start         # ...and enable and (re)start LoginProxy
 #     ./quickstart.sh --dry-run       # print what would be done
 #
-# Running it again upgrades the binaries and the shipped unit files. It never
-# overwrites /etc/loginproxy/loginproxy.yaml, an MFA key or NGINX site
-# configuration. Restarting after an upgrade happens only with --start, and
-# only after the new binaries accept the configuration.
+# Running it again upgrades the binaries. When a configuration file it
+# installs (loginproxy.yaml, the systemd units, the logrotate file, the NGINX
+# snippet) already exists and differs, it shows the diff and asks whether to
+# keep it, overwrite it or edit it; a replaced file is saved first under
+# /etc/loginproxy/replaced/. With --yes it keeps loginproxy.yaml and
+# replaces the others. It never touches an MFA key or your NGINX sites.
+# Restarting after an upgrade happens only with --start, and only after the
+# new binaries accept the configuration.
 set -euo pipefail
 
 usage() {
@@ -39,7 +43,9 @@ usage: quickstart.sh [--start] [--mfa-key] [--no-test] [--yes] [--dry-run]
   --mfa-key   create /etc/loginproxy/mfa.key if missing (needed by realms with
               authentication: password+totp or totp)
   --no-test   skip the end-to-end check of the built binaries
-  --yes       do not ask for confirmation before each step
+  --yes       do not ask for confirmation before each step; for configuration
+              files that exist and differ, keep loginproxy.yaml and replace
+              the others (saving them under /etc/loginproxy/replaced/)
   --dry-run   print the commands that change the system, run none of them
 EOF
 }
@@ -80,6 +86,19 @@ if [ "$(id -u)" -eq 0 ]; then SUDO=(); else SUDO=(sudo); fi
 as_root() {
     if listing; then printf '    # %s\n' "$*"; return 0; fi
     "${SUDO[@]}" "$@"
+}
+# root_test and root_cat see the filesystem as root does: /etc/loginproxy
+# is not searchable by ordinary users, so a plain [ -e ] would miss an
+# existing configuration. A dry run uses sudo only if it needs no password.
+root_test() {
+    if [ "$(id -u)" -eq 0 ]; then test "$@"
+    elif [ "$DRY" -eq 1 ]; then sudo -n test "$@" 2>/dev/null || test "$@"
+    else sudo test "$@"; fi
+}
+root_cat() {
+    if [ "$(id -u)" -eq 0 ]; then cat -- "$1"
+    elif [ "$DRY" -eq 1 ]; then sudo -n cat -- "$1" 2>/dev/null || cat -- "$1"
+    else sudo cat -- "$1"; fi
 }
 as_service() { # as the loginproxy user
     if listing; then printf '    # (as %s) %s\n' "$USER_" "$*"; return 0; fi
@@ -165,6 +184,121 @@ if command -v nginx >/dev/null || [ -d /etc/nginx ]; then
     done
 fi
 
+# --- Configuration files ---------------------------------------------------
+
+TMPD=$(mktemp -d)
+trap '[ -n "$TMPD" ] && rm -rf -- "$TMPD"' EXIT
+STAMP=$(date +%Y%m%dT%H%M%S)
+REPLACED=$ETC/replaced/$STAMP
+
+# show_diff OLD NEW OLD_LABEL NEW_LABEL: a unified diff, through a pager
+# when it does not fit on the screen.
+show_diff() {
+    local out=$TMPD/diff rows
+    diff -u --label "$3" --label "$4" "$1" "$2" >"$out" || true
+    rows=$(tput lines </dev/tty 2>/dev/null || echo 24)
+    if [ "$(wc -l <"$out")" -gt $((rows - 6)) ] && command -v less >/dev/null; then
+        less -FRX "$out" </dev/tty >/dev/tty
+    else
+        sed 's/^/    /' "$out"
+    fi
+}
+
+# save_replaced DEST: keeps a copy of a file about to be replaced. Not next
+# to it: systemd and logrotate would read a backup left in their
+# directories.
+save_replaced() {
+    as_root install -d -m 0750 -o root -g "$USER_" "$ETC/replaced" "$REPLACED"
+    as_root cp -p -- "$1" "$REPLACED/"
+    note "the previous $1 is saved in $REPLACED/"
+}
+
+# install_conf SRC DEST MODE OWNER GROUP UNATTENDED installs a configuration
+# file. If DEST exists and differs, it shows the diff and asks whether to
+# keep it, overwrite it or edit it. UNATTENDED (keep or replace) is the
+# choice made with --yes.
+install_conf() {
+    local src=$1 dest=$2 unattended=$6
+    local inst=(install -m "$3" -o "$4" -g "$5")
+    if [ "$PLAN" -eq 1 ]; then
+        printf '    # %s %s %s
+' "${inst[*]}" "$src" "$dest"
+        return 0
+    fi
+    if ! root_test -e "$dest"; then
+        as_root "${inst[@]}" "$src" "$dest"
+        return 0
+    fi
+    local cur=$TMPD/current edited=$TMPD/edited ans
+    if ! root_cat "$dest" >"$cur" 2>/dev/null; then
+        note "$dest exists, but could not be read to compare; left as it is"
+        return 0
+    fi
+    if cmp -s "$cur" "$src"; then
+        note "$dest is up to date"
+        return 0
+    fi
+    if [ "$DRY" -eq 1 ]; then
+        note "$dest differs from the new version: you would be shown the diff and asked (with --yes: $unattended)"
+        return 0
+    fi
+    if [ "$YES" -eq 1 ]; then
+        if [ "$unattended" = replace ]; then
+            save_replaced "$dest"
+            as_root "${inst[@]}" "$src" "$dest"
+            note "replaced $dest with the new version"
+        else
+            note "$dest differs from the new version ($src); kept"
+        fi
+        return 0
+    fi
+
+    printf '    %s differs from the new version:\n' "$dest"
+    show_diff "$cur" "$src" "installed: $dest" "new: ${src#"$SRC"/}"
+    rm -f -- "$edited"
+    while true; do
+        if [ -e "$edited" ]; then
+            printf '    [i]nstall your edited version, [e]dit again, [d]iff it, [k]eep the installed file, [o]verwrite with the new one? [i/e/d/k/o/q] ' >/dev/tty
+        else
+            printf '    [k]eep the installed file, [o]verwrite it with the new one, [e]dit, [d]iff again? [K/o/e/d/q] ' >/dev/tty
+        fi
+        read -r ans </dev/tty || die "no answer; $dest was left as it is"
+        case ${ans,,} in
+            k|keep|'')
+                if [ -z "$ans" ] && [ -e "$edited" ]; then continue; fi
+                note "kept $dest"
+                return 0 ;;
+            o|overwrite)
+                save_replaced "$dest"
+                as_root "${inst[@]}" "$src" "$dest"
+                note "replaced $dest with the new version"
+                return 0 ;;
+            e|edit)
+                [ -e "$edited" ] || cp -- "$cur" "$edited"
+                note "editing a copy of $dest; the new version, for reference, is $src"
+                # Split into words, for settings such as "code --wait".
+                local editor
+                read -ra editor <<<"${VISUAL:-${EDITOR:-vi}}"
+                "${editor[@]}" "$edited" </dev/tty >/dev/tty ||
+                    note "the editor exited with an error"
+                show_diff "$cur" "$edited" "installed: $dest" "edited" ;;
+            d|diff)
+                if [ -e "$edited" ]; then
+                    show_diff "$cur" "$edited" "installed: $dest" "edited"
+                else
+                    show_diff "$cur" "$src" "installed: $dest" "new: ${src#"$SRC"/}"
+                fi ;;
+            i|install)
+                [ -e "$edited" ] || continue
+                save_replaced "$dest"
+                as_root "${inst[@]}" "$edited" "$dest"
+                note "installed your edited $dest"
+                return 0 ;;
+            q|quit) die "stopped at your request; $dest was left as it is" ;;
+        esac
+    done
+}
+
 # --- Steps -----------------------------------------------------------------
 
 build() {
@@ -199,20 +333,17 @@ install_files() { # DEPLOYMENT.md, "Installing"
     as_root install -m 0755 "$SRC/bin/loginproxy" "$SRC/bin/loginproxyctl" "$BIN/"
     as_root install -d -m 0750 -o root -g "$USER_" "$ETC"
     as_root install -d -m 0700 -o "$USER_" -g "$USER_" "$STATE"
-    if [ -e "$CONF" ]; then
-        note "$CONF exists; left as it is"
-    else
-        as_root install -m 0640 -o root -g "$USER_" "$SRC/loginproxy.example.yaml" "$CONF"
-        note "installed the example configuration as $CONF: edit it for your applications"
-    fi
-    as_root install -m 0644 "$SRC/deploy/systemd/loginproxy.service" \
-        "$SRC/deploy/systemd/loginproxy-backup.service" "$SRC/deploy/systemd/loginproxy-backup.timer" "$UNITS/"
+    install_conf "$SRC/loginproxy.example.yaml" "$CONF" 0640 root "$USER_" keep
+    local u
+    for u in loginproxy.service loginproxy-backup.service loginproxy-backup.timer; do
+        install_conf "$SRC/deploy/systemd/$u" "$UNITS/$u" 0644 root root replace
+    done
     as_root systemctl daemon-reload
 }
 
 extras() {
     if [ -d /etc/logrotate.d ]; then
-        as_root install -m 0644 "$SRC/deploy/logrotate/loginproxy" /etc/logrotate.d/loginproxy
+        install_conf "$SRC/deploy/logrotate/loginproxy" /etc/logrotate.d/loginproxy 0644 root root replace
     fi
     as_root install -d -m 0755 "$DOC"
     as_root install -m 0644 "$SRC"/README.md "$SRC"/LICENSE "$SRC"/docs/*.md "$DOC/"
@@ -220,11 +351,11 @@ extras() {
 
 nginx_files() {
     as_root install -d -m 0755 /etc/nginx/snippets
-    as_root install -m 0644 "$SRC/deploy/nginx/loginproxy-common.conf" /etc/nginx/snippets/
+    install_conf "$SRC/deploy/nginx/loginproxy-common.conf" /etc/nginx/snippets/loginproxy-common.conf 0644 root root replace
     # The site configuration is an example with placeholder hosts and no
     # certificates: installed where NGINX does not load it, so that it
     # cannot break "nginx -t".
-    as_root install -m 0644 "$SRC/deploy/nginx/loginproxy.conf" "$ETC/nginx-example.conf"
+    install_conf "$SRC/deploy/nginx/loginproxy.conf" "$ETC/nginx-example.conf" 0644 root root replace
     note "adapt $ETC/nginx-example.conf into your NGINX site"
 }
 
@@ -284,7 +415,7 @@ if [ -d /etc/nginx ]; then
     step optional "install the NGINX snippet and example site" nginx_files
 fi
 if [ "$MFA_KEY" -eq 1 ]; then
-    if [ -e "$ETC/mfa.key" ]; then
+    if root_test -e "$ETC/mfa.key"; then
         say "MFA key"
         note "$ETC/mfa.key exists; a key is never replaced"
     else
