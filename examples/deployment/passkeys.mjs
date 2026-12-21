@@ -23,7 +23,11 @@ const expect = (want, got, what) => {
 
 const profile = mkdtempSync(join(tmpdir(), "lp-passkeys-"));
 const proc = spawn(chrome, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
-  "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  "--no-first-run", "--no-default-browser-check", "about:blank"],
+  // Its own process group, so that stopping it also stops its helper
+  // processes, which otherwise keep writing to the profile.
+  { stdio: ["ignore", "ignore", "pipe"], detached: true });
+const exited = new Promise((r) => proc.on("exit", r));
 const wsURL = await new Promise((resolve, reject) => {
   let buf = "";
   proc.stderr.on("data", (d) => {
@@ -176,8 +180,14 @@ try {
   failed = true;
 } finally {
   ws.close();
-  proc.kill();
-  await new Promise((r) => proc.on("exit", r));
-  rmSync(profile, { recursive: true, force: true });
+  try { process.kill(-proc.pid, "SIGTERM"); } catch { proc.kill(); }
+  await exited;
+  // A helper that outlived the group signal may still be writing for a
+  // moment; a profile left behind is not a test failure.
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (e) {
+    console.log(`warn  browser profile not removed: ${e.message}`);
+  }
 }
 process.exit(failed ? 1 : 0);
