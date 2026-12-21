@@ -17,8 +17,9 @@ const (
 	// HeaderUserKind is "person" or "service".
 	HeaderUserKind = "X-Auth-User-Kind"
 	// HeaderMethods lists how the credential was authenticated,
-	// comma-separated: pwd, otp, rec (a recovery code), or token for
-	// access tokens (ADR 0020).
+	// comma-separated: pwd, otp, rec (a recovery code) and pop (a
+	// passkey) for sessions; token for access tokens, or key for tokens
+	// obtained by SSH key login (ADRs 0020 to 0022).
 	HeaderMethods = "X-Auth-Methods"
 )
 

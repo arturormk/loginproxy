@@ -1616,9 +1616,9 @@ The following are outside the initial scope:
 - Replacement of NGINX.
 - TLS certificate provisioning.
 
-Multi-factor authentication, passkeys, recovery codes, open registration and established federation protocols may be considered after the core architecture has been validated.
+Open registration and established federation protocols may be considered after the core architecture has been validated.
 
-Multi-factor authentication is the top priority for development after version 1.0. Passkeys and recovery codes belong with it: a second factor needs a way back in when it is lost. The other features listed above come after it.
+Multi-factor authentication was planned as the top priority after version 1.0. Once the core architecture was validated it was brought forward and is implemented before 1.0: authenticator codes (TOTP) with recovery codes and enrollment invitations (ADR 0020), SSH key login for service accounts (ADR 0021), and passkeys as a second factor or for passwordless sign-in (ADR 0022). Realms that allow only passkeys remain deferred. The other features listed above come after version 1.0.
 
 These future features should not dictate unnecessary complexity in the first implementation.
 

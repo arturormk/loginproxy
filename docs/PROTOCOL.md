@@ -35,7 +35,7 @@ Status: Milestone 8 (version 1.0 readiness). Header names are provisional until 
 | `X-Auth-Session-Id` | UUID of the session, or of the access token; stable for its lifetime, including token rotations |
 | `X-Auth-Credential` | `session` (browser cookie) or `access_token` (bearer token) |
 | `X-Auth-User-Kind` | `person` or `service` (a service account, which only uses access tokens) |
-| `X-Auth-Methods` | how the credential was authenticated: `pwd`, `otp`, `rec` (a recovery code), comma-separated; `token` for access tokens an administrator issued, `key` for those a machine obtained with its SSH key |
+| `X-Auth-Methods` | how the credential was authenticated: `pwd`, `otp`, `rec` (a recovery code), `pop` (a passkey), comma-separated; `token` for access tokens an administrator issued, `key` for those a machine obtained with its SSH key |
 | `X-Forwarded-For` | the client address, as one entry |
 | `X-Forwarded-Proto` | `http` or `https`, as seen by the ingress |
 | `X-Forwarded-Host` | the original `Host` (also kept in `Host`) |
